@@ -43,6 +43,24 @@ export function kickFollowupDrainIfIdle(key: string): void {
   scheduleFollowupDrain(key, cb);
 }
 
+export function recoverStuckFollowupDrain(key: string): boolean {
+  const cleaned = key.trim();
+  if (!cleaned) {
+    return false;
+  }
+  const queue = FOLLOWUP_QUEUES.get(cleaned);
+  if (!queue || (queue.items.length === 0 && queue.droppedCount === 0)) {
+    return false;
+  }
+  const cb = FOLLOWUP_RUN_CALLBACKS.get(cleaned);
+  if (!cb) {
+    return false;
+  }
+  queue.draining = false;
+  scheduleFollowupDrain(cleaned, cb);
+  return true;
+}
+
 type OriginRoutingMetadata = Pick<
   FollowupRun,
   "originatingChannel" | "originatingTo" | "originatingAccountId" | "originatingThreadId"

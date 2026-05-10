@@ -75,12 +75,20 @@ function enqueueRestartSentinelWake(
     accountId?: string;
     threadId?: string | number;
   },
+  opts: { requestHeartbeat?: boolean } = {},
 ) {
   enqueueSystemEvent(message, {
     sessionKey,
     ...(deliveryContext ? { deliveryContext } : {}),
   });
-  requestHeartbeat({ source: "restart-sentinel", intent: "immediate", reason: "wake", sessionKey });
+  if (opts.requestHeartbeat !== false) {
+    requestHeartbeat({
+      source: "restart-sentinel",
+      intent: "immediate",
+      reason: "wake",
+      sessionKey,
+    });
+  }
 }
 
 async function waitForOutboundRetry(delayMs: number) {
@@ -220,6 +228,7 @@ function resolveQueuedSessionDeliveryContext(entry: QueuedSessionDelivery):
 async function deliverQueuedSessionDelivery(params: {
   deps: CliDeps;
   entry: QueuedSessionDelivery;
+  requestHeartbeat?: boolean;
 }) {
   const { cfg, storePath, canonicalKey } = loadSessionEntry(params.entry.sessionKey);
   const queuedDeliveryContext = resolveQueuedSessionDeliveryContext(params.entry);
@@ -235,12 +244,14 @@ async function deliverQueuedSessionDelivery(params: {
           }
         : {}),
     });
-    requestHeartbeat({
-      source: "restart-sentinel",
-      intent: "immediate",
-      reason: "wake",
-      sessionKey: canonicalKey,
-    });
+    if (params.requestHeartbeat !== false) {
+      requestHeartbeat({
+        source: "restart-sentinel",
+        intent: "immediate",
+        reason: "wake",
+        sessionKey: canonicalKey,
+      });
+    }
     return;
   }
 
@@ -255,12 +266,14 @@ async function deliverQueuedSessionDelivery(params: {
           }
         : {}),
     });
-    requestHeartbeat({
-      source: "restart-sentinel",
-      intent: "immediate",
-      reason: "wake",
-      sessionKey: canonicalKey,
-    });
+    if (params.requestHeartbeat !== false) {
+      requestHeartbeat({
+        source: "restart-sentinel",
+        intent: "immediate",
+        reason: "wake",
+        sessionKey: canonicalKey,
+      });
+    }
     return;
   }
 
@@ -387,12 +400,18 @@ async function drainRestartContinuationQueue(params: {
   deps: CliDeps;
   entryId: string;
   log: SessionDeliveryRecoveryLogger;
+  requestHeartbeat?: boolean;
 }) {
   await drainPendingSessionDeliveries({
     drainKey: `restart-continuation:${params.entryId}`,
     logLabel: "restart continuation",
     log: params.log,
-    deliver: (entry) => deliverQueuedSessionDelivery({ deps: params.deps, entry }),
+    deliver: (entry) =>
+      deliverQueuedSessionDelivery({
+        deps: params.deps,
+        entry,
+        requestHeartbeat: params.requestHeartbeat,
+      }),
     selectEntry: (entry) => ({
       match: entry.id === params.entryId,
       bypassBackoff: true,
@@ -404,9 +423,15 @@ export async function recoverPendingRestartContinuationDeliveries(params: {
   deps: CliDeps;
   log?: SessionDeliveryRecoveryLogger;
   maxEnqueuedAt?: number;
+  requestHeartbeat?: boolean;
 }) {
   await recoverPendingSessionDeliveries({
-    deliver: (entry) => deliverQueuedSessionDelivery({ deps: params.deps, entry }),
+    deliver: (entry) =>
+      deliverQueuedSessionDelivery({
+        deps: params.deps,
+        entry,
+        requestHeartbeat: params.requestHeartbeat,
+      }),
     log: params.log ?? log,
     maxEnqueuedAt: params.maxEnqueuedAt,
   });
@@ -414,6 +439,8 @@ export async function recoverPendingRestartContinuationDeliveries(params: {
 
 async function loadRestartSentinelStartupTask(params: {
   deps: CliDeps;
+  requestHeartbeat?: boolean;
+  deferContinuationMs?: number;
 }): Promise<StartupTask | null> {
   const sentinel = await readRestartSentinel();
   if (!sentinel) {
@@ -533,7 +560,9 @@ async function loadRestartSentinelStartupTask(params: {
     }
 
     await removeRestartSentinelFile(sentinelPath);
-    enqueueRestartSentinelWake(message, sessionKey, wakeDeliveryContext);
+    enqueueRestartSentinelWake(message, sessionKey, wakeDeliveryContext, {
+      requestHeartbeat: params.requestHeartbeat,
+    });
 
     if (resolvedTo && channel) {
       const outboundSession = buildOutboundSessionContext({
@@ -557,11 +586,29 @@ async function loadRestartSentinelStartupTask(params: {
     }
 
     if (continuationQueueId) {
-      await drainRestartContinuationQueue({
+      const deferContinuationMs =
+        typeof params.deferContinuationMs === "number" &&
+        Number.isFinite(params.deferContinuationMs) &&
+        params.deferContinuationMs > 0
+          ? Math.floor(params.deferContinuationMs)
+          : 0;
+      const continuationDrain = {
         deps: params.deps,
         entryId: continuationQueueId,
         log,
-      });
+        requestHeartbeat: deferContinuationMs > 0 ? true : params.requestHeartbeat,
+      };
+      if (deferContinuationMs > 0) {
+        log.info(`restart continuation deferred for ${deferContinuationMs}ms`);
+        const timer = setTimeout(() => {
+          void drainRestartContinuationQueue(continuationDrain).catch((err) => {
+            log.warn(`restart continuation delayed drain failed: ${String(err)}`);
+          });
+        }, deferContinuationMs);
+        timer.unref?.();
+      } else {
+        await drainRestartContinuationQueue(continuationDrain);
+      }
     }
 
     return { status: "ran" as const };
@@ -574,7 +621,11 @@ async function loadRestartSentinelStartupTask(params: {
   };
 }
 
-export async function scheduleRestartSentinelWake(params: { deps: CliDeps }) {
+export async function scheduleRestartSentinelWake(params: {
+  deps: CliDeps;
+  requestHeartbeat?: boolean;
+  deferContinuationMs?: number;
+}) {
   const task = await loadRestartSentinelStartupTask(params);
   if (!task) {
     return;

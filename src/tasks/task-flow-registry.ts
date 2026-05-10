@@ -205,6 +205,9 @@ export function deriveTaskFlowStatusFromTask(
   if (task.status === "cancelled") {
     return "cancelled";
   }
+  if (task.status === "timed_out") {
+    return "timed_out";
+  }
   if (task.status === "lost") {
     return "lost";
   }
@@ -216,6 +219,7 @@ function isTerminalTaskFlowStatus(status: TaskFlowStatus): boolean {
     status === "succeeded" ||
     status === "blocked" ||
     status === "failed" ||
+    status === "timed_out" ||
     status === "cancelled" ||
     status === "lost"
   );

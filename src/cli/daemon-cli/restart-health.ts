@@ -18,7 +18,11 @@ import {
 } from "../../shared/string-coerce.js";
 import { sleep } from "../../utils.js";
 
-export const DEFAULT_RESTART_HEALTH_TIMEOUT_MS = 60_000;
+// Cold starts after a package reinstall can spend well over a minute in native
+// module/plugin imports before the gateway is actually unhealthy. Keep the CLI
+// waiter aligned with that reality so a clean restart does not report a false
+// failure while the LaunchAgent is still making forward progress.
+export const DEFAULT_RESTART_HEALTH_TIMEOUT_MS = 240_000;
 export const DEFAULT_RESTART_HEALTH_DELAY_MS = 500;
 export const DEFAULT_RESTART_HEALTH_ATTEMPTS = Math.ceil(
   DEFAULT_RESTART_HEALTH_TIMEOUT_MS / DEFAULT_RESTART_HEALTH_DELAY_MS,

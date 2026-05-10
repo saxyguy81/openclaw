@@ -108,7 +108,7 @@ async function inspectAmbiguousOwnershipWithProbe(
 }
 
 async function waitForStoppedFreeGatewayRestart() {
-  const attempts = process.platform === "win32" ? 360 : 120;
+  const attempts = 480;
   const service = makeGatewayService({ status: "stopped" });
   inspectPortUsage.mockResolvedValue({
     port: 18789,

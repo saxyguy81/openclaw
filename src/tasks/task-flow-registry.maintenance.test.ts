@@ -117,7 +117,7 @@ describe("task-flow-registry maintenance", () => {
         syncMode: "task_mirrored",
         ownerKey: "agent:main:main",
         goal: "Failed ACP task",
-        status: "failed",
+        status: "timed_out",
         createdAt: 100,
         updatedAt: 250,
         endedAt: 200,

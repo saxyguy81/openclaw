@@ -24,6 +24,7 @@ function isTerminalFlow(flow: TaskFlowRecord): boolean {
     flow.status === "succeeded" ||
     flow.status === "blocked" ||
     flow.status === "failed" ||
+    flow.status === "timed_out" ||
     flow.status === "cancelled" ||
     flow.status === "lost"
   );

@@ -1,7 +1,7 @@
 import { importFreshModule } from "openclaw/plugin-sdk/test-fixtures";
 import { describe, expect, it, vi } from "vitest";
 import type { FollowupRun, QueueSettings } from "./queue.js";
-import { enqueueFollowupRun, scheduleFollowupDrain } from "./queue.js";
+import { enqueueFollowupRun, recoverStuckFollowupDrain, scheduleFollowupDrain } from "./queue.js";
 import {
   createDeferred,
   createQueueTestRun as createRun,
@@ -231,6 +231,37 @@ describe("followup queue drain restart after idle window", () => {
     expect(calls).toHaveLength(2);
     expect(calls[0]?.prompt).toBe("first");
     expect(calls[1]?.prompt).toBe("second");
+  });
+
+  it("recovers a stale draining queue without waiting for a new inbound message", async () => {
+    const key = `test-stale-drain-recovery-${Date.now()}`;
+    const calls: FollowupRun[] = [];
+    const settings: QueueSettings = { mode: "followup", debounceMs: 0, cap: 50 };
+    const firstGate = createDeferred<void>();
+    const firstStarted = createDeferred<void>();
+    const recoveredProcessed = createDeferred<void>();
+    let callCount = 0;
+    const runFollowup = async (run: FollowupRun) => {
+      callCount += 1;
+      if (callCount === 1) {
+        firstStarted.resolve();
+        await firstGate.promise;
+        return;
+      }
+      calls.push(run);
+      recoveredProcessed.resolve();
+    };
+
+    enqueueFollowupRun(key, createRun({ prompt: "stale-item" }), settings);
+    scheduleFollowupDrain(key, runFollowup);
+    await firstStarted.promise;
+
+    expect(recoverStuckFollowupDrain(key)).toBe(true);
+    await recoveredProcessed.promise;
+    firstGate.resolve();
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.prompt).toBe("stale-item");
   });
 
   it("does not process messages after clearSessionQueues clears the callback", async () => {

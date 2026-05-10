@@ -38,7 +38,7 @@ import type { DaemonLifecycleOptions } from "./types.js";
 
 const POST_RESTART_HEALTH_ATTEMPTS = DEFAULT_RESTART_HEALTH_ATTEMPTS;
 const POST_RESTART_HEALTH_DELAY_MS = DEFAULT_RESTART_HEALTH_DELAY_MS;
-const WINDOWS_POST_RESTART_HEALTH_TIMEOUT_MS = 180_000;
+const WINDOWS_POST_RESTART_HEALTH_TIMEOUT_MS = 240_000;
 
 function postRestartHealthAttempts(): number {
   return process.platform === "win32"

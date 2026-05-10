@@ -13,6 +13,7 @@ const mocks = vi.hoisted(() => ({
   resolveActiveEmbeddedRunSessionId: vi.fn(),
   resolveActiveEmbeddedRunHandleSessionId: vi.fn(),
   resolveEmbeddedSessionLane: vi.fn((key: string) => `session:${key}`),
+  recoverStuckFollowupDrain: vi.fn(),
   waitForEmbeddedPiRunEnd: vi.fn(),
   diag: {
     debug: vi.fn(),
@@ -51,6 +52,10 @@ vi.mock("../agents/pi-embedded-runner/lanes.js", () => ({
   resolveEmbeddedSessionLane: mocks.resolveEmbeddedSessionLane,
 }));
 
+vi.mock("../auto-reply/reply/queue/drain.js", () => ({
+  recoverStuckFollowupDrain: mocks.recoverStuckFollowupDrain,
+}));
+
 vi.mock("../process/command-queue.js", () => ({
   getCommandLaneSnapshot: mocks.getCommandLaneSnapshot,
   resetCommandLane: mocks.resetCommandLane,
@@ -84,6 +89,8 @@ function resetMocks() {
   mocks.resolveActiveEmbeddedRunSessionId.mockReset();
   mocks.resolveActiveEmbeddedRunHandleSessionId.mockReset();
   mocks.resolveEmbeddedSessionLane.mockClear();
+  mocks.recoverStuckFollowupDrain.mockReset();
+  mocks.recoverStuckFollowupDrain.mockReturnValue(false);
   mocks.waitForEmbeddedPiRunEnd.mockReset();
   mocks.diag.debug.mockReset();
   mocks.diag.warn.mockReset();
@@ -307,6 +314,30 @@ describe("stuck session recovery", () => {
 
     expect(mocks.resetCommandLane).toHaveBeenCalledWith("session:agent:main:main");
     expect(mocks.diag.warn).toHaveBeenCalledWith(expect.stringContaining("reason=no_active_work"));
+  });
+
+  it("restarts stale follow-up drain when queued work exists without active work", async () => {
+    mocks.resolveActiveEmbeddedRunHandleSessionId.mockReturnValue(undefined);
+    mocks.resolveActiveEmbeddedRunSessionId.mockReturnValue(undefined);
+    mocks.isEmbeddedPiRunActive.mockReturnValue(false);
+    mocks.resetCommandLane.mockReturnValue(0);
+    mocks.recoverStuckFollowupDrain.mockReturnValue(true);
+
+    await recoverStuckDiagnosticSession({
+      sessionId: "stale-session",
+      sessionKey: "agent:main:main",
+      ageMs: 180_000,
+      queueDepth: 1,
+    });
+
+    expect(mocks.resetCommandLane).toHaveBeenCalledWith("session:agent:main:main");
+    expect(mocks.recoverStuckFollowupDrain).toHaveBeenCalledWith("agent:main:main");
+    expect(mocks.diag.warn).toHaveBeenCalledWith(
+      expect.stringContaining("action=restart_followup_drain"),
+    );
+    expect(mocks.diag.warn).not.toHaveBeenCalledWith(
+      expect.stringContaining("reason=no_active_work"),
+    );
   });
 
   it("releases a stale session-id lane when no session key is available", async () => {

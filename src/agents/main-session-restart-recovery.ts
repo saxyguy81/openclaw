@@ -2,7 +2,7 @@
  * Post-restart recovery for main sessions interrupted while holding a transcript lock.
  */
 
-import crypto from "node:crypto";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { resolveStateDir } from "../config/paths.js";
@@ -13,10 +13,9 @@ import {
   resolveSessionTranscriptPathInDir,
   updateSessionStore,
 } from "../config/sessions.js";
-import { callGateway } from "../gateway/call.js";
 import { readSessionMessagesAsync } from "../gateway/session-utils.fs.js";
+import { formatErrorMessage } from "../infra/errors.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
-import { CommandLane } from "../process/lanes.js";
 import { isAcpSessionKey, isCronSessionKey, isSubagentSessionKey } from "../routing/session-key.js";
 import { resolveAgentSessionDirs } from "./session-dirs.js";
 import type { SessionLockInspection } from "./session-write-lock.js";
@@ -26,6 +25,15 @@ const log = createSubsystemLogger("main-session-restart-recovery");
 const DEFAULT_RECOVERY_DELAY_MS = 5_000;
 const MAX_RECOVERY_RETRIES = 3;
 const RETRY_BACKOFF_MULTIPLIER = 2;
+const DEFAULT_CHILD_RESUME_TIMEOUT_MS = 20 * 60 * 1000;
+const MAX_CHILD_OUTPUT_BYTES = 64 * 1024;
+const CHILD_ENTRYPOINT_ENV = "OPENCLAW_RESTART_RECOVERY_ENTRYPOINT";
+const CHILD_TIMEOUT_MS_ENV = "OPENCLAW_RESTART_RECOVERY_CHILD_TIMEOUT_MS";
+
+type ResumeMainSessionRunner = (params: {
+  sessionKey: string;
+  message: string;
+}) => Promise<void>;
 
 function shouldSkipMainRecovery(entry: SessionEntry, sessionKey: string): boolean {
   if (typeof entry.spawnDepth === "number" && entry.spawnDepth > 0) {
@@ -127,11 +135,157 @@ function buildResumeMessage(pendingFinalDeliveryText?: string | null): string {
   return base;
 }
 
+function parsePositiveInteger(value: string | undefined, fallback: number): number {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return fallback;
+  }
+  return Math.floor(parsed);
+}
+
+function appendBounded(current: string, chunk: Buffer | string): string {
+  const next = `${current}${chunk.toString()}`;
+  if (next.length <= MAX_CHILD_OUTPUT_BYTES) {
+    return next;
+  }
+  return next.slice(next.length - MAX_CHILD_OUTPUT_BYTES);
+}
+
+function resolveRestartRecoveryEntrypoint(env: NodeJS.ProcessEnv = process.env): string {
+  const override = env[CHILD_ENTRYPOINT_ENV]?.trim();
+  if (override) {
+    return override;
+  }
+  const argvEntry = process.argv[1]?.trim();
+  if (argvEntry) {
+    return argvEntry;
+  }
+  throw new Error("cannot resolve OpenClaw entrypoint for restart recovery child process");
+}
+
+function buildLocalAgentResumeInvocation(params: {
+  sessionKey: string;
+  message: string;
+  env?: NodeJS.ProcessEnv;
+}): { command: string; args: string[]; timeoutMs: number } {
+  const env = params.env ?? process.env;
+  const timeoutMs = parsePositiveInteger(env[CHILD_TIMEOUT_MS_ENV], DEFAULT_CHILD_RESUME_TIMEOUT_MS);
+  const agentTimeoutSeconds = Math.max(1, Math.floor(timeoutMs / 1000) - 30);
+  return {
+    command: process.execPath,
+    args: [
+      resolveRestartRecoveryEntrypoint(env),
+      "agent",
+      "--local",
+      "--json",
+      "--session-key",
+      params.sessionKey,
+      "--message",
+      params.message,
+      "--timeout",
+      String(agentTimeoutSeconds),
+    ],
+    timeoutMs,
+  };
+}
+
+function runResumeInChildProcess(params: {
+  sessionKey: string;
+  message: string;
+}): Promise<void> {
+  const invocation = buildLocalAgentResumeInvocation(params);
+  return new Promise((resolve, reject) => {
+    let stdoutTail = "";
+    let stderrTail = "";
+    let settled = false;
+    let timer: NodeJS.Timeout | undefined;
+    const child = spawn(invocation.command, invocation.args, {
+      env: process.env,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+
+    const finish = (err?: Error) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      if (timer) {
+        clearTimeout(timer);
+      }
+      if (err) {
+        reject(err);
+      } else {
+        resolve();
+      }
+    };
+
+    timer = setTimeout(() => {
+      child.kill("SIGTERM");
+      finish(
+        new Error(
+          `restart recovery child timed out after ${invocation.timeoutMs}ms for ${params.sessionKey}`,
+        ),
+      );
+    }, invocation.timeoutMs);
+    timer.unref?.();
+
+    child.stdout?.on("data", (chunk) => {
+      stdoutTail = appendBounded(stdoutTail, chunk);
+    });
+    child.stderr?.on("data", (chunk) => {
+      stderrTail = appendBounded(stderrTail, chunk);
+    });
+    child.on("error", (err) => {
+      finish(err);
+    });
+    child.on("close", (code, signal) => {
+      if (code === 0) {
+        finish();
+        return;
+      }
+      const details = [
+        signal ? `signal ${signal}` : `exit ${code ?? "unknown"}`,
+        stderrTail.trim() ? `stderr: ${stderrTail.trim()}` : "",
+        stdoutTail.trim() ? `stdout: ${stdoutTail.trim()}` : "",
+      ]
+        .filter(Boolean)
+        .join("; ");
+      finish(new Error(`restart recovery child failed for ${params.sessionKey}: ${details}`));
+    });
+  });
+}
+
+async function markSessionRecoveryAttempt(params: {
+  storePath: string;
+  sessionKey: string;
+  attemptedAt: number;
+}): Promise<void> {
+  await updateSessionStore(
+    params.storePath,
+    (store) => {
+      const entry = store[params.sessionKey];
+      if (!entry || entry.status !== "running") {
+        return;
+      }
+      entry.mainSessionRestartRecovery = {
+        ...entry.mainSessionRestartRecovery,
+        state: "resume_attempted",
+        lastAttemptAt: params.attemptedAt,
+      };
+      delete entry.mainSessionRestartRecovery.reason;
+      store[params.sessionKey] = entry;
+    },
+    { skipMaintenance: true },
+  );
+}
+
 async function markSessionFailed(params: {
   storePath: string;
   sessionKey: string;
   reason: string;
 }): Promise<void> {
+  const now = Date.now();
   await updateSessionStore(
     params.storePath,
     (store) => {
@@ -141,8 +295,8 @@ async function markSessionFailed(params: {
       }
       entry.status = "failed";
       entry.abortedLastRun = true;
-      entry.endedAt = Date.now();
-      entry.updatedAt = entry.endedAt;
+      entry.endedAt = now;
+      entry.updatedAt = now;
       entry.pendingFinalDelivery = undefined;
       entry.pendingFinalDeliveryText = undefined;
       entry.pendingFinalDeliveryCreatedAt = undefined;
@@ -150,6 +304,13 @@ async function markSessionFailed(params: {
       entry.pendingFinalDeliveryAttemptCount = undefined;
       entry.pendingFinalDeliveryLastError = undefined;
       entry.pendingFinalDeliveryContext = undefined;
+      entry.mainSessionRestartRecovery = {
+        ...entry.mainSessionRestartRecovery,
+        state: "failed",
+        lastAttemptAt: entry.mainSessionRestartRecovery?.lastAttemptAt ?? now,
+        lastCompletedAt: now,
+        reason: params.reason,
+      };
       store[params.sessionKey] = entry;
     },
     { skipMaintenance: true },
@@ -161,18 +322,18 @@ async function resumeMainSession(params: {
   storePath: string;
   sessionKey: string;
   pendingFinalDeliveryText?: string | null;
+  resumeRunner: ResumeMainSessionRunner;
 }): Promise<boolean> {
+  const attemptedAt = Date.now();
+  await markSessionRecoveryAttempt({
+    storePath: params.storePath,
+    sessionKey: params.sessionKey,
+    attemptedAt,
+  });
   try {
-    await callGateway<{ runId: string }>({
-      method: "agent",
-      params: {
-        message: buildResumeMessage(params.pendingFinalDeliveryText),
-        sessionKey: params.sessionKey,
-        idempotencyKey: crypto.randomUUID(),
-        deliver: false,
-        lane: CommandLane.Main,
-      },
-      timeoutMs: 10_000,
+    await params.resumeRunner({
+      sessionKey: params.sessionKey,
+      message: buildResumeMessage(params.pendingFinalDeliveryText),
     });
     await updateSessionStore(
       params.storePath,
@@ -190,6 +351,13 @@ async function resumeMainSession(params: {
             (entry.pendingFinalDeliveryAttemptCount ?? 0) + 1;
           entry.pendingFinalDeliveryLastError = null;
         }
+        entry.mainSessionRestartRecovery = {
+          ...entry.mainSessionRestartRecovery,
+          state: "resumed",
+          lastAttemptAt: entry.mainSessionRestartRecovery?.lastAttemptAt ?? now,
+          lastCompletedAt: now,
+        };
+        delete entry.mainSessionRestartRecovery.reason;
         store[params.sessionKey] = entry;
       },
       { skipMaintenance: true },
@@ -201,7 +369,27 @@ async function resumeMainSession(params: {
     );
     return true;
   } catch (err) {
-    log.warn(`failed to resume interrupted main session ${params.sessionKey}: ${String(err)}`);
+    const reason = formatErrorMessage(err);
+    await updateSessionStore(
+      params.storePath,
+      (store) => {
+        const entry = store[params.sessionKey];
+        if (!entry || entry.status !== "running") {
+          return;
+        }
+        const now = Date.now();
+        entry.mainSessionRestartRecovery = {
+          ...entry.mainSessionRestartRecovery,
+          state: "failed",
+          lastAttemptAt: entry.mainSessionRestartRecovery?.lastAttemptAt ?? attemptedAt,
+          lastCompletedAt: now,
+          reason,
+        };
+        store[params.sessionKey] = entry;
+      },
+      { skipMaintenance: true },
+    );
+    log.warn(`failed to resume interrupted main session ${params.sessionKey}: ${reason}`);
     return false;
   }
 }
@@ -222,6 +410,7 @@ export async function markRestartAbortedMainSessionsFromLocks(params: {
   }
 
   const storePath = path.join(sessionsDir, "sessions.json");
+  const interruptedAt = Date.now();
   await updateSessionStore(
     storePath,
     (store) => {
@@ -238,6 +427,11 @@ export async function markRestartAbortedMainSessionsFromLocks(params: {
           continue;
         }
         entry.abortedLastRun = true;
+        entry.mainSessionRestartRecovery = {
+          state: "interrupted",
+          interruptedAt,
+          reason: "stale transcript lock cleaned",
+        };
         store[sessionKey] = entry;
         result.marked++;
       }
@@ -254,6 +448,7 @@ export async function markRestartAbortedMainSessionsFromLocks(params: {
 async function recoverStore(params: {
   storePath: string;
   resumedSessionKeys: Set<string>;
+  resumeRunner: ResumeMainSessionRunner;
 }): Promise<{ recovered: number; failed: number; skipped: number }> {
   const result = { recovered: 0, failed: 0, skipped: 0 };
   let store: Record<string, SessionEntry>;
@@ -313,6 +508,7 @@ async function recoverStore(params: {
       storePath: params.storePath,
       sessionKey,
       pendingFinalDeliveryText: entry.pendingFinalDeliveryText,
+      resumeRunner: params.resumeRunner,
     });
     if (resumed) {
       params.resumedSessionKeys.add(sessionKey);
@@ -329,10 +525,12 @@ export async function recoverRestartAbortedMainSessions(
   params: {
     stateDir?: string;
     resumedSessionKeys?: Set<string>;
+    resumeRunner?: ResumeMainSessionRunner;
   } = {},
 ): Promise<{ recovered: number; failed: number; skipped: number }> {
   const result = { recovered: 0, failed: 0, skipped: 0 };
   const resumedSessionKeys = params.resumedSessionKeys ?? new Set<string>();
+  const resumeRunner = params.resumeRunner ?? runResumeInChildProcess;
   const stateDir = params.stateDir ?? resolveStateDir(process.env);
   const sessionDirs = await resolveAgentSessionDirs(stateDir);
 
@@ -340,6 +538,7 @@ export async function recoverRestartAbortedMainSessions(
     const storeResult = await recoverStore({
       storePath: path.join(sessionsDir, "sessions.json"),
       resumedSessionKeys,
+      resumeRunner,
     });
     result.recovered += storeResult.recovered;
     result.failed += storeResult.failed;
@@ -359,6 +558,7 @@ export function scheduleRestartAbortedMainSessionRecovery(
     delayMs?: number;
     maxRetries?: number;
     stateDir?: string;
+    resumeRunner?: ResumeMainSessionRunner;
   } = {},
 ): void {
   const initialDelay = params.delayMs ?? DEFAULT_RECOVERY_DELAY_MS;
@@ -370,6 +570,7 @@ export function scheduleRestartAbortedMainSessionRecovery(
       void recoverRestartAbortedMainSessions({
         stateDir: params.stateDir,
         resumedSessionKeys,
+        resumeRunner: params.resumeRunner,
       })
         .then((result) => {
           if (result.failed > 0 && attempt < maxRetries) {
@@ -389,3 +590,9 @@ export function scheduleRestartAbortedMainSessionRecovery(
 
   attemptRecovery(1, initialDelay);
 }
+
+export const __testing = {
+  buildLocalAgentResumeInvocation,
+  resolveRestartRecoveryEntrypoint,
+  runResumeInChildProcess,
+};

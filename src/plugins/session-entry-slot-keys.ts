@@ -13,6 +13,7 @@ const SESSION_ENTRY_RESERVED_SLOT_KEY_LIST = [
   "pluginNextTurnInjections",
   "sessionId",
   "updatedAt",
+  "mainSessionRestartRecovery",
   "sessionFile",
   "spawnedBy",
   "spawnedWorkspaceDir",

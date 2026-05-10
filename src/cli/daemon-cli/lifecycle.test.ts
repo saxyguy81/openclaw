@@ -100,7 +100,7 @@ vi.mock("./start-repair.js", () => ({
 }));
 
 vi.mock("./restart-health.js", () => ({
-  DEFAULT_RESTART_HEALTH_ATTEMPTS: 120,
+  DEFAULT_RESTART_HEALTH_ATTEMPTS: 480,
   DEFAULT_RESTART_HEALTH_DELAY_MS: 500,
   waitForGatewayHealthyListener,
   waitForGatewayHealthyRestart,
@@ -374,12 +374,12 @@ describe("runDaemonRestart health checks", () => {
       runtime: { status: "stopped" },
       portUsage: { port: 18789, status: "free", listeners: [], hints: [] },
       waitOutcome: "timeout",
-      elapsedMs: 60_000,
+      elapsedMs: 240_000,
     };
     waitForGatewayHealthyRestart.mockResolvedValue(unhealthy);
 
     await expect(runDaemonRestart({ json: true })).rejects.toMatchObject({
-      message: "Gateway restart timed out after 60s waiting for health checks.",
+      message: "Gateway restart timed out after 240s waiting for health checks.",
       hints: [
         formatCliCommand("openclaw gateway status --deep"),
         formatCliCommand("openclaw doctor"),
@@ -402,7 +402,7 @@ describe("runDaemonRestart health checks", () => {
 
     expect(waitForGatewayHealthyRestart).toHaveBeenCalledWith(
       expect.objectContaining({
-        attempts: 360,
+        attempts: 480,
         delayMs: 500,
         includeUnknownListenersAsStale: true,
         port: 18789,

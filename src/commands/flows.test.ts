@@ -120,6 +120,30 @@ describe("flows commands", () => {
     });
   });
 
+  it("lists timed-out flows with the specific timeout status", async () => {
+    await withTaskFlowCommandStateDir(async () => {
+      createManagedTaskFlow({
+        ownerKey: "agent:main:main",
+        controllerId: "tests/flows-command",
+        goal: "Restart restitution doc follow-up",
+        status: "timed_out",
+        createdAt: 100,
+        updatedAt: 200,
+        endedAt: 200,
+      });
+
+      const runtime = createRuntime();
+      await flowsListCommand({ json: false, status: "timed_out" }, runtime);
+
+      const output = vi
+        .mocked(runtime.log)
+        .mock.calls.map((call) => String(call[0]))
+        .join("\n");
+      expect(output).toContain("timed_out");
+      expect(output).toContain("Restart restitution doc follow-up");
+    });
+  });
+
   it("shows one TaskFlow with linked task details in text mode", async () => {
     await withTaskFlowCommandStateDir(async () => {
       const flow = createManagedTaskFlow({

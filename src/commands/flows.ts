@@ -53,7 +53,7 @@ function formatFlowStatusCell(status: TaskFlowStatus, rich: boolean) {
   if (status === "succeeded") {
     return theme.success(padded);
   }
-  if (status === "failed" || status === "lost") {
+  if (status === "failed" || status === "timed_out" || status === "lost") {
     return theme.error(padded);
   }
   if (status === "running") {

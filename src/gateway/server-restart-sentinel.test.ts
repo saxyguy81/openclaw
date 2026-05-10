@@ -329,6 +329,94 @@ describe("scheduleRestartSentinelWake", () => {
     expect(mocks.logWarn).not.toHaveBeenCalled();
   });
 
+  it("can enqueue the sentinel note without immediately waking an agent turn", async () => {
+    await scheduleRestartSentinelWake({ deps: {} as never, requestHeartbeat: false });
+
+    expect(mocks.enqueueSystemEvent).toHaveBeenCalledWith(
+      "restart message",
+      expect.objectContaining({
+        sessionKey: "agent:main:main",
+      }),
+    );
+    expect(mocks.requestHeartbeat).not.toHaveBeenCalled();
+    expect(mocks.deliverOutboundPayloads).toHaveBeenCalled();
+  });
+
+  it("defers startup agentTurn continuation delivery without an immediate wake", async () => {
+    vi.useFakeTimers();
+    mocks.readRestartSentinel.mockResolvedValue({
+      payload: {
+        sessionKey: "agent:main:main",
+        deliveryContext: {
+          channel: "whatsapp",
+          to: "+15550002",
+          accountId: "acct-2",
+        },
+        ts: 123,
+        continuation: {
+          kind: "agentTurn",
+          message: "continue",
+        },
+      },
+    } as Awaited<ReturnType<typeof mocks.readRestartSentinel>>);
+
+    await scheduleRestartSentinelWake({
+      deps: {} as never,
+      requestHeartbeat: false,
+      deferContinuationMs: 1_000,
+    });
+
+    expect(mocks.recordInboundSessionAndDispatchReply).not.toHaveBeenCalled();
+    expect(mocks.requestHeartbeat).not.toHaveBeenCalled();
+    expect(mocks.drainPendingSessionDeliveries).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(999);
+    expect(mocks.recordInboundSessionAndDispatchReply).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(mocks.drainPendingSessionDeliveries).toHaveBeenCalledTimes(1);
+    expect(mocks.recordInboundSessionAndDispatchReply).toHaveBeenCalledTimes(1);
+    expect(mocks.requestHeartbeat).not.toHaveBeenCalled();
+  });
+
+  it("defers startup systemEvent continuation wake until the continuation delay elapses", async () => {
+    vi.useFakeTimers();
+    mocks.readRestartSentinel.mockResolvedValue({
+      payload: {
+        sessionKey: "agent:main:main",
+        deliveryContext: {
+          channel: "whatsapp",
+          to: "+15550002",
+          accountId: "acct-2",
+        },
+        ts: 123,
+        continuation: {
+          kind: "systemEvent",
+          text: "continue after restart",
+        },
+      },
+    } as Awaited<ReturnType<typeof mocks.readRestartSentinel>>);
+
+    await scheduleRestartSentinelWake({
+      deps: {} as never,
+      requestHeartbeat: false,
+      deferContinuationMs: 1_000,
+    });
+
+    expect(mocks.enqueueSystemEvent).toHaveBeenCalledTimes(1);
+    expect(mocks.requestHeartbeat).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(mocks.enqueueSystemEvent).toHaveBeenCalledTimes(2);
+    expect(mocks.requestHeartbeat).toHaveBeenCalledWith({
+      source: "restart-sentinel",
+      intent: "immediate",
+      reason: "wake",
+      sessionKey: "agent:main:main",
+    });
+  });
+
   it("retries outbound delivery once and logs a warning without dropping the agent wake", async () => {
     vi.useFakeTimers();
     mocks.deliverOutboundPayloads

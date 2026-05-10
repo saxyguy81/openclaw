@@ -6,6 +6,7 @@ import {
   resolveActiveEmbeddedRunSessionId,
   resolveActiveEmbeddedRunHandleSessionId,
 } from "../agents/pi-embedded-runner/runs.js";
+import { recoverStuckFollowupDrain } from "../auto-reply/reply/queue/drain.js";
 import { getCommandLaneSnapshot, resetCommandLane } from "../process/command-queue.js";
 import { diagnosticLogger as diag } from "./diagnostic-runtime.js";
 import {
@@ -128,9 +129,17 @@ export async function recoverStuckDiagnosticSession(
 
     const released =
       sessionLane && (!activeSessionId || !aborted || !drained) ? resetCommandLane(sessionLane) : 0;
+    const restartedFollowupDrain =
+      !aborted && released === 0 && (params.queueDepth ?? 0) > 0 && params.sessionKey
+        ? recoverStuckFollowupDrain(params.sessionKey)
+        : false;
 
-    if (aborted || released > 0) {
-      const action = aborted ? "abort_embedded_run" : "release_lane";
+    if (aborted || released > 0 || restartedFollowupDrain) {
+      const action = aborted
+        ? "abort_embedded_run"
+        : restartedFollowupDrain
+          ? "restart_followup_drain"
+          : "release_lane";
       const stoppedFields = formatStoppedCronSessionDiagnosticFields(
         resolveCronSessionDiagnosticContext({ sessionKey: params.sessionKey, activeSessionId }),
       );

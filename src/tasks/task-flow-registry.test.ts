@@ -341,6 +341,25 @@ describe("task-flow-registry", () => {
         updatedAt: 200,
       });
 
+      const timedOutCreated = createTaskFlowForTask({
+        task: {
+          ownerKey: "agent:main:main",
+          taskId: "task-timeout",
+          notifyPolicy: "done_only",
+          status: "timed_out",
+          label: "Timeout permissions",
+          task: "Timeout permissions",
+          createdAt: 100,
+          lastEventAt: 350,
+          endedAt: 275,
+        },
+      });
+      expect(timedOutCreated).toMatchObject({
+        status: "timed_out",
+        endedAt: 275,
+        updatedAt: 275,
+      });
+
       const managed = createManagedTaskFlow({
         ownerKey: "agent:main:main",
         controllerId: "tests/managed",

@@ -134,6 +134,20 @@ export type SessionPluginNextTurnInjection = {
   metadata?: SessionPluginJsonValue;
 };
 
+export type MainSessionRestartRecoveryState =
+  | "interrupted"
+  | "resume_attempted"
+  | "resumed"
+  | "failed";
+
+export type MainSessionRestartRecovery = {
+  state: MainSessionRestartRecoveryState;
+  interruptedAt?: number;
+  lastAttemptAt?: number;
+  lastCompletedAt?: number;
+  reason?: string;
+};
+
 export type SubagentRecoveryState = {
   /** Consecutive accepted automatic orphan-recovery resumes in the rapid re-wedge window. */
   automaticAttempts?: number;
@@ -171,6 +185,8 @@ export type SessionEntry = {
   pluginNextTurnInjections?: Record<string, SessionPluginNextTurnInjection[]>;
   sessionId: string;
   updatedAt: number;
+  /** Durable state for main-session restart recovery after stale transcript locks are cleaned. */
+  mainSessionRestartRecovery?: MainSessionRestartRecovery;
   sessionFile?: string;
   /** Parent session key that spawned this session (used for sandbox session-tool scoping). */
   spawnedBy?: string;

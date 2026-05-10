@@ -207,6 +207,7 @@ export function listTaskFlowAuditFindings(
       flow.status !== "cancelled" &&
       flow.status !== "failed" &&
       flow.status !== "succeeded" &&
+      flow.status !== "timed_out" &&
       flow.status !== "lost" &&
       activeTasks.length === 0 &&
       now - flow.cancelRequestedAt >= cancelStuckMs

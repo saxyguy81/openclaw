@@ -18,6 +18,7 @@ export type TaskFlowStatus =
   | "blocked"
   | "succeeded"
   | "failed"
+  | "timed_out"
   | "cancelled"
   | "lost";
 
