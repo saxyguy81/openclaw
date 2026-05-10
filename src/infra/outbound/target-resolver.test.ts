@@ -1,6 +1,11 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ChannelDirectoryEntry } from "../../channels/plugins/types.js";
 import type { OpenClawConfig } from "../../config/config.js";
+import {
+  onInternalDiagnosticEvent,
+  resetDiagnosticEventsForTest,
+  type DiagnosticEventPayload,
+} from "../diagnostic-events.js";
 type TargetResolverModule = typeof import("./target-resolver.js");
 
 let resetDirectoryCache: TargetResolverModule["resetDirectoryCache"];
@@ -53,7 +58,12 @@ beforeEach(() => {
   mocks.getActivePluginChannelRegistryVersion.mockReset();
   mocks.getActivePluginChannelRegistryVersion.mockReturnValue(1);
   resetDirectoryCache();
+  resetDiagnosticEventsForTest();
 });
+
+function flushDiagnosticEvents() {
+  return new Promise((resolve) => setImmediate(resolve));
+}
 
 async function expectOkResolution(
   params: Parameters<typeof resolveMessagingTarget>[0],
@@ -109,6 +119,69 @@ describe("resolveMessagingTarget (directory fallback)", () => {
     expect(second.target.to).toBe("123456789");
     expect(mocks.listGroups).toHaveBeenCalledTimes(1);
     expect(mocks.listGroupsLive).toHaveBeenCalledTimes(1);
+  });
+
+  it("strips provider and target prefixes before directory matching", async () => {
+    const entry: ChannelDirectoryEntry = {
+      kind: "group",
+      id: "channel:C0AFN08FF6W",
+      name: "talk-max2",
+    };
+    mocks.listGroups.mockResolvedValue([entry]);
+    mocks.listGroupsLive.mockResolvedValue([]);
+
+    const result = await expectOkResolution({
+      cfg,
+      channel: "slack",
+      input: "slack:channel:talk-max2",
+    });
+
+    expect(result.target).toEqual({
+      to: "channel:C0AFN08FF6W",
+      kind: "group",
+      source: "directory",
+      display: "talk-max2",
+    });
+    expect(mocks.resolveTarget).not.toHaveBeenCalled();
+  });
+
+  it("emits sanitized target resolution diagnostics", async () => {
+    const events: DiagnosticEventPayload[] = [];
+    const unsubscribe = onInternalDiagnosticEvent((event) => events.push(event));
+    const entry: ChannelDirectoryEntry = { kind: "group", id: "123456789", name: "support" };
+    mocks.listGroups.mockResolvedValue([entry]);
+    mocks.listGroupsLive.mockResolvedValue([]);
+
+    try {
+      await expectOkResolution({
+        cfg,
+        channel: "richchat",
+        input: "support",
+      });
+      await flushDiagnosticEvents();
+    } finally {
+      unsubscribe();
+    }
+
+    const resolveEvents = events.filter((event) => event.type.startsWith("target.resolve."));
+    expect(resolveEvents).toEqual([
+      expect.objectContaining({
+        type: "target.resolve.started",
+        channel: "richchat",
+        inputKind: "name_like",
+      }),
+      expect.objectContaining({
+        type: "target.resolve.completed",
+        channel: "richchat",
+        inputKind: "name_like",
+        outcome: "resolved",
+        source: "directory",
+        resolvedKind: "group",
+        durationMs: expect.any(Number),
+      }),
+    ]);
+    expect(JSON.stringify(resolveEvents)).not.toContain("support");
+    expect(JSON.stringify(resolveEvents)).not.toContain("123456789");
   });
 
   it("skips directory lookup for direct ids", async () => {

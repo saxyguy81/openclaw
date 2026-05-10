@@ -228,6 +228,25 @@ function sanitizeDiagnosticEvent(event: DiagnosticEventPayload): DiagnosticStabi
       record.outcome = "error";
       assignReasonCode(record, event.errorCategory);
       break;
+    case "target.resolve.started":
+      record.channel = event.channel;
+      record.action = event.inputKind;
+      break;
+    case "target.resolve.completed":
+      record.channel = event.channel;
+      record.action = event.inputKind;
+      record.durationMs = event.durationMs;
+      record.outcome = event.outcome;
+      record.source = event.source;
+      record.count = event.candidateCount;
+      break;
+    case "target.resolve.error":
+      record.channel = event.channel;
+      record.action = event.inputKind;
+      record.durationMs = event.durationMs;
+      record.outcome = "error";
+      assignReasonCode(record, event.errorCategory);
+      break;
     case "session.state":
       record.outcome = event.state;
       assignReasonCode(record, event.reason);

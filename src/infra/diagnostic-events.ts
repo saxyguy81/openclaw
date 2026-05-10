@@ -114,6 +114,34 @@ export type DiagnosticMessageDeliveryErrorEvent = DiagnosticMessageDeliveryBaseE
   errorCategory: string;
 };
 
+export type DiagnosticTargetResolveInputKind = "empty" | "id_like" | "name_like";
+
+type DiagnosticTargetResolveBaseEvent = DiagnosticBaseEvent & {
+  channel: string;
+  accountId?: string;
+  preferredKind?: string;
+  inputKind: DiagnosticTargetResolveInputKind;
+};
+
+export type DiagnosticTargetResolveStartedEvent = DiagnosticTargetResolveBaseEvent & {
+  type: "target.resolve.started";
+};
+
+export type DiagnosticTargetResolveCompletedEvent = DiagnosticTargetResolveBaseEvent & {
+  type: "target.resolve.completed";
+  durationMs: number;
+  outcome: "resolved" | "unresolved" | "ambiguous";
+  resolvedKind?: string;
+  source?: "normalized" | "directory";
+  candidateCount?: number;
+};
+
+export type DiagnosticTargetResolveErrorEvent = DiagnosticTargetResolveBaseEvent & {
+  type: "target.resolve.error";
+  durationMs: number;
+  errorCategory: string;
+};
+
 export type DiagnosticSessionStateEvent = DiagnosticBaseEvent & {
   type: "session.state";
   sessionKey?: string;
@@ -516,6 +544,9 @@ export type DiagnosticEventPayload =
   | DiagnosticMessageDeliveryStartedEvent
   | DiagnosticMessageDeliveryCompletedEvent
   | DiagnosticMessageDeliveryErrorEvent
+  | DiagnosticTargetResolveStartedEvent
+  | DiagnosticTargetResolveCompletedEvent
+  | DiagnosticTargetResolveErrorEvent
   | DiagnosticSessionStateEvent
   | DiagnosticSessionLongRunningEvent
   | DiagnosticSessionStalledEvent
@@ -589,6 +620,9 @@ const ASYNC_DIAGNOSTIC_EVENT_TYPES = new Set<DiagnosticEventPayload["type"]>([
   "message.delivery.started",
   "message.delivery.completed",
   "message.delivery.error",
+  "target.resolve.started",
+  "target.resolve.completed",
+  "target.resolve.error",
   "model.call.started",
   "model.call.completed",
   "model.call.error",

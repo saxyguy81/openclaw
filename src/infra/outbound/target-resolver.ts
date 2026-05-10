@@ -7,6 +7,11 @@ import type {
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { defaultRuntime, type RuntimeEnv } from "../../runtime.js";
 import { normalizeLowercaseStringOrEmpty } from "../../shared/string-coerce.js";
+import { diagnosticErrorCategory } from "../diagnostic-error-metadata.js";
+import {
+  emitDiagnosticEvent,
+  type DiagnosticTargetResolveInputKind,
+} from "../diagnostic-events.js";
 import { buildDirectoryCacheKey, DirectoryCache } from "./directory-cache.js";
 import { ambiguousTargetError, unknownTargetError } from "./target-errors.js";
 import { maybeResolveIdLikeTarget, type ResolvedIdLikeTarget } from "./target-id-resolution.js";
@@ -78,9 +83,14 @@ function normalizeQuery(value: string): string {
   return normalizeLowercaseStringOrEmpty(value);
 }
 
-function stripTargetPrefixes(value: string): string {
-  return value
-    .replace(/^(channel|user):/i, "")
+function stripTargetPrefixes(value: string, provider?: ChannelId): string {
+  let normalized = value.trim();
+  const providerPrefix = provider ? `${provider}:` : undefined;
+  if (providerPrefix && normalized.toLowerCase().startsWith(providerPrefix.toLowerCase())) {
+    normalized = normalized.slice(providerPrefix.length).trim();
+  }
+  return normalized
+    .replace(/^(channel|group|user|dm):/i, "")
     .replace(/^[@#]/, "")
     .trim();
 }
@@ -188,9 +198,14 @@ function matchesDirectoryEntry(params: {
   if (!query) {
     return false;
   }
-  const id = stripTargetPrefixes(normalizeDirectoryEntryId(params.channel, params.entry));
-  const name = params.entry.name ? stripTargetPrefixes(params.entry.name) : "";
-  const handle = params.entry.handle ? stripTargetPrefixes(params.entry.handle) : "";
+  const id = stripTargetPrefixes(
+    normalizeDirectoryEntryId(params.channel, params.entry),
+    params.channel,
+  );
+  const name = params.entry.name ? stripTargetPrefixes(params.entry.name, params.channel) : "";
+  const handle = params.entry.handle
+    ? stripTargetPrefixes(params.entry.handle, params.channel)
+    : "";
   const candidates = [id, name, handle].map((value) => normalizeQuery(value)).filter(Boolean);
   return candidates.some((value) => value === query || value.includes(query));
 }
@@ -316,6 +331,89 @@ function buildNormalizedResolveResult(params: {
   };
 }
 
+function classifyTargetResolveInput(params: {
+  raw: string;
+  channel: ChannelId;
+  normalizedInput?: ReturnType<typeof resolveNormalizedTargetInput>;
+  normalized?: string;
+}): DiagnosticTargetResolveInputKind {
+  if (!params.raw) {
+    return "empty";
+  }
+  if (
+    params.normalizedInput &&
+    params.normalized !== undefined &&
+    looksLikeTargetId({
+      channel: params.channel,
+      raw: params.normalizedInput.raw,
+      normalized: params.normalized,
+    })
+  ) {
+    return "id_like";
+  }
+  return "name_like";
+}
+
+function emitTargetResolveStarted(params: {
+  channel: ChannelId;
+  accountId?: string | null;
+  preferredKind?: TargetResolveKind;
+  inputKind: DiagnosticTargetResolveInputKind;
+}) {
+  emitDiagnosticEvent({
+    type: "target.resolve.started",
+    channel: params.channel,
+    accountId: params.accountId ?? undefined,
+    preferredKind: params.preferredKind,
+    inputKind: params.inputKind,
+  });
+}
+
+function emitTargetResolveCompleted(params: {
+  channel: ChannelId;
+  accountId?: string | null;
+  preferredKind?: TargetResolveKind;
+  inputKind: DiagnosticTargetResolveInputKind;
+  result: ResolveMessagingTargetResult;
+  durationMs: number;
+}) {
+  emitDiagnosticEvent({
+    type: "target.resolve.completed",
+    channel: params.channel,
+    accountId: params.accountId ?? undefined,
+    preferredKind: params.preferredKind,
+    inputKind: params.inputKind,
+    durationMs: params.durationMs,
+    outcome: params.result.ok
+      ? "resolved"
+      : params.result.candidates?.length
+        ? "ambiguous"
+        : "unresolved",
+    resolvedKind: params.result.ok ? params.result.target.kind : undefined,
+    source: params.result.ok ? params.result.target.source : undefined,
+    candidateCount: params.result.ok ? undefined : params.result.candidates?.length,
+  });
+}
+
+function emitTargetResolveError(params: {
+  channel: ChannelId;
+  accountId?: string | null;
+  preferredKind?: TargetResolveKind;
+  inputKind: DiagnosticTargetResolveInputKind;
+  durationMs: number;
+  error: unknown;
+}) {
+  emitDiagnosticEvent({
+    type: "target.resolve.error",
+    channel: params.channel,
+    accountId: params.accountId ?? undefined,
+    preferredKind: params.preferredKind,
+    inputKind: params.inputKind,
+    durationMs: params.durationMs,
+    errorCategory: diagnosticErrorCategory(params.error),
+  });
+}
+
 function pickAmbiguousMatch(
   entries: ChannelDirectoryEntry[],
   mode: ResolveAmbiguousMode,
@@ -345,106 +443,148 @@ export async function resolveMessagingTarget(params: {
   resolveAmbiguous?: ResolveAmbiguousMode;
 }): Promise<ResolveMessagingTargetResult> {
   const raw = normalizeChannelTargetInput(params.input);
-  if (!raw) {
-    return { ok: false, error: new Error("Target is required") };
-  }
-  const plugin = getChannelPlugin(params.channel);
-  const providerLabel = plugin?.meta?.label ?? params.channel;
-  const hint = plugin?.messaging?.targetResolver?.hint;
-  const kind = detectTargetKind(params.channel, raw, params.preferredKind);
   const normalizedInput = resolveNormalizedTargetInput(params.channel, raw);
   const normalized = normalizedInput?.normalized ?? raw;
-  if (
-    normalizedInput &&
-    looksLikeTargetId({
-      channel: params.channel,
-      raw: normalizedInput.raw,
-      normalized,
-    })
-  ) {
-    const resolvedIdLikeTarget = await maybeResolveIdLikeTarget({
-      cfg: params.cfg,
-      channel: params.channel,
-      input: raw,
-      accountId: params.accountId,
-      preferredKind: params.preferredKind,
-    });
-    if (resolvedIdLikeTarget) {
-      return {
-        ok: true,
-        target: resolvedIdLikeTarget,
-      };
-    }
-    return buildNormalizedResolveResult({
-      normalized,
-      kind,
-    });
-  }
-  const query = stripTargetPrefixes(raw);
-  const entries = await getDirectoryEntries({
-    cfg: params.cfg,
+  const inputKind = classifyTargetResolveInput({
+    raw,
+    channel: params.channel,
+    normalizedInput,
+    normalized,
+  });
+  const startedAt = Date.now();
+  emitTargetResolveStarted({
     channel: params.channel,
     accountId: params.accountId,
-    kind: kind === "user" ? "user" : "group",
-    query,
-    runtime: params.runtime,
-    preferLiveOnMiss: true,
+    preferredKind: params.preferredKind,
+    inputKind,
   });
-  const match = resolveMatch({ channel: params.channel, entries, query });
-  if (match.kind === "single") {
-    const entry = match.entry;
-    return {
-      ok: true,
-      target: {
-        to: normalizeDirectoryEntryId(params.channel, entry),
-        kind,
-        display: entry.name ?? entry.handle ?? stripTargetPrefixes(entry.id),
-        source: "directory",
-      },
-    };
-  }
-  if (match.kind === "ambiguous") {
-    const mode = params.resolveAmbiguous ?? "error";
-    if (mode !== "error") {
-      const best = pickAmbiguousMatch(match.entries, mode);
-      if (best) {
-        return {
-          ok: true,
-          target: {
-            to: normalizeDirectoryEntryId(params.channel, best),
-            kind,
-            display: best.name ?? best.handle ?? stripTargetPrefixes(best.id),
-            source: "directory",
-          },
-        };
-      }
-    }
-    return {
-      ok: false,
-      error: ambiguousTargetError(providerLabel, raw, hint),
-      candidates: match.entries,
-    };
-  }
-  const resolvedFallbackTarget = asResolvedMessagingTarget(
-    await maybeResolvePluginMessagingTarget({
-      cfg: params.cfg,
+  const finish = (result: ResolveMessagingTargetResult) => {
+    emitTargetResolveCompleted({
       channel: params.channel,
-      input: raw,
       accountId: params.accountId,
       preferredKind: params.preferredKind,
-    }),
-  );
-  if (resolvedFallbackTarget) {
-    return {
-      ok: true,
-      target: resolvedFallbackTarget,
-    };
-  }
-
-  return {
-    ok: false,
-    error: unknownTargetError(providerLabel, raw, hint),
+      inputKind,
+      result,
+      durationMs: Date.now() - startedAt,
+    });
+    return result;
   };
+  const fail = (error: unknown): never => {
+    emitTargetResolveError({
+      channel: params.channel,
+      accountId: params.accountId,
+      preferredKind: params.preferredKind,
+      inputKind,
+      durationMs: Date.now() - startedAt,
+      error,
+    });
+    throw error;
+  };
+
+  try {
+    if (!raw) {
+      return finish({ ok: false, error: new Error("Target is required") });
+    }
+    const plugin = getChannelPlugin(params.channel);
+    const providerLabel = plugin?.meta?.label ?? params.channel;
+    const hint = plugin?.messaging?.targetResolver?.hint;
+    const kind = detectTargetKind(params.channel, raw, params.preferredKind);
+    if (
+      normalizedInput &&
+      looksLikeTargetId({
+        channel: params.channel,
+        raw: normalizedInput.raw,
+        normalized,
+      })
+    ) {
+      const resolvedIdLikeTarget = await maybeResolveIdLikeTarget({
+        cfg: params.cfg,
+        channel: params.channel,
+        input: raw,
+        accountId: params.accountId,
+        preferredKind: params.preferredKind,
+      });
+      if (resolvedIdLikeTarget) {
+        return finish({
+          ok: true,
+          target: resolvedIdLikeTarget,
+        });
+      }
+      return finish(
+        buildNormalizedResolveResult({
+          normalized,
+          kind,
+        }),
+      );
+    }
+    const query = stripTargetPrefixes(raw, params.channel);
+    const entries = await getDirectoryEntries({
+      cfg: params.cfg,
+      channel: params.channel,
+      accountId: params.accountId,
+      kind: kind === "user" ? "user" : "group",
+      query,
+      runtime: params.runtime,
+      preferLiveOnMiss: true,
+    });
+    const match = resolveMatch({ channel: params.channel, entries, query });
+    if (match.kind === "single") {
+      const entry = match.entry;
+      return finish({
+        ok: true,
+        target: {
+          to: normalizeDirectoryEntryId(params.channel, entry),
+          kind,
+          display: entry.name ?? entry.handle ?? stripTargetPrefixes(entry.id, params.channel),
+          source: "directory",
+        },
+      });
+    }
+    if (match.kind === "ambiguous") {
+      const mode = params.resolveAmbiguous ?? "error";
+      if (mode !== "error") {
+        const best = pickAmbiguousMatch(match.entries, mode);
+        if (best) {
+          return finish({
+            ok: true,
+            target: {
+              to: normalizeDirectoryEntryId(params.channel, best),
+              kind,
+              display: best.name ?? best.handle ?? stripTargetPrefixes(best.id, params.channel),
+              source: "directory",
+            },
+          });
+        }
+      }
+      return finish({
+        ok: false,
+        error: ambiguousTargetError(providerLabel, raw, hint),
+        candidates: match.entries,
+      });
+    }
+    const resolvedFallbackTarget = asResolvedMessagingTarget(
+      await maybeResolvePluginMessagingTarget({
+        cfg: params.cfg,
+        channel: params.channel,
+        input: raw,
+        accountId: params.accountId,
+        preferredKind: params.preferredKind,
+      }),
+    );
+    if (resolvedFallbackTarget) {
+      return finish({
+        ok: true,
+        target: resolvedFallbackTarget,
+      });
+    }
+
+    return finish({
+      ok: false,
+      error: unknownTargetError(providerLabel, raw, hint),
+    });
+  } catch (err) {
+    return fail(err);
+  }
 }
 
 export async function lookupDirectoryDisplay(params: {
