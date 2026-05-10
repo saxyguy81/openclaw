@@ -105,6 +105,19 @@ function resolvePositiveTokenCount(value: number | undefined): number | undefine
     : undefined;
 }
 
+function stripRuntimeOnlyResolvedSkills<T extends SessionEntry["skillsSnapshot"]>(snapshot: T): T {
+  if (!snapshot || typeof snapshot !== "object" || !Object.hasOwn(snapshot, "resolvedSkills")) {
+    return snapshot;
+  }
+  const {
+    resolvedSkills: _resolvedSkills,
+    ...stripped
+  } = snapshot as NonNullable<SessionEntry["skillsSnapshot"]> & {
+    resolvedSkills?: unknown;
+  };
+  return stripped as T;
+}
+
 export async function ensureSkillSnapshot(params: {
   sessionEntry?: SessionEntry;
   sessionStore?: Record<string, SessionEntry>;
@@ -116,6 +129,13 @@ export async function ensureSkillSnapshot(params: {
   cfg: OpenClawConfig;
   /** If provided, only load skills with these names (for per-channel skill filtering) */
   skillFilter?: string[];
+  /**
+   * Channel auto-replies normally run the embedded agent in a child process. In
+   * that path the gateway should keep only the lightweight skills prompt/catalog
+   * and let the child load full SKILL.md bodies, otherwise a message can pin the
+   * gateway event loop on synchronous file reads before the child even starts.
+   */
+  deferResolvedSkills?: boolean;
 }): Promise<{
   sessionEntry?: SessionEntry;
   skillsSnapshot?: SessionEntry["skillsSnapshot"];
@@ -141,6 +161,7 @@ export async function ensureSkillSnapshot(params: {
     workspaceDir,
     cfg,
     skillFilter,
+    deferResolvedSkills,
   } = params;
 
   let nextEntry = sessionEntry;
@@ -160,14 +181,20 @@ export async function ensureSkillSnapshot(params: {
   const shouldRefreshSnapshot =
     shouldRefreshSnapshotForVersion(existingSnapshot?.version, snapshotVersion) ||
     !matchesSkillFilter(existingSnapshot?.skillFilter, skillFilter);
-  const buildSnapshot = () =>
-    buildWorkspaceSkillSnapshot(workspaceDir, {
+  const buildSnapshot = (): NonNullable<SessionEntry["skillsSnapshot"]> => {
+    const snapshot = buildWorkspaceSkillSnapshot(workspaceDir, {
       config: cfg,
       agentId: sessionAgentId,
       skillFilter,
       eligibility: { remote: remoteEligibility },
       snapshotVersion,
     });
+    return deferResolvedSkills ? stripRuntimeOnlyResolvedSkills(snapshot) : snapshot;
+  };
+  const hydrateOrDeferResolvedSkills = (snapshot: NonNullable<SessionEntry["skillsSnapshot"]>) =>
+    deferResolvedSkills
+      ? stripRuntimeOnlyResolvedSkills(snapshot)
+      : hydrateResolvedSkills(snapshot, buildSnapshot);
 
   if (isFirstTurnInSession && sessionStore && sessionKey) {
     const current = nextEntry ??
@@ -178,7 +205,7 @@ export async function ensureSkillSnapshot(params: {
     const skillSnapshot =
       !current.skillsSnapshot || shouldRefreshSnapshot
         ? buildSnapshot()
-        : hydrateResolvedSkills(current.skillsSnapshot, buildSnapshot);
+        : hydrateOrDeferResolvedSkills(current.skillsSnapshot);
     nextEntry = {
       ...current,
       sessionId: sessionId ?? current.sessionId ?? crypto.randomUUID(),
@@ -195,10 +222,10 @@ export async function ensureSkillSnapshot(params: {
     (nextEntry?.skillsSnapshot !== existingSnapshot || !shouldRefreshSnapshot);
   const skillsSnapshot =
     hasFreshSnapshotInEntry && nextEntry?.skillsSnapshot
-      ? hydrateResolvedSkills(nextEntry.skillsSnapshot, buildSnapshot)
+      ? hydrateOrDeferResolvedSkills(nextEntry.skillsSnapshot)
       : shouldRefreshSnapshot || !nextEntry?.skillsSnapshot
         ? buildSnapshot()
-        : hydrateResolvedSkills(nextEntry.skillsSnapshot, buildSnapshot);
+        : hydrateOrDeferResolvedSkills(nextEntry.skillsSnapshot);
   if (
     skillsSnapshot &&
     sessionStore &&

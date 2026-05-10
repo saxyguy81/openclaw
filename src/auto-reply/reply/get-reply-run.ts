@@ -27,6 +27,10 @@ import {
 import { createLazyImportLoader } from "../../shared/lazy-promise.js";
 import type { SilentReplyConversationType } from "../../shared/silent-reply-policy.js";
 import { normalizeOptionalString } from "../../shared/string-coerce.js";
+import {
+  isDeliverableMessageChannel,
+  normalizeMessageChannel,
+} from "../../utils/message-channel.js";
 import { isReasoningTagProvider } from "../../utils/provider-utils.js";
 import { hasControlCommand } from "../command-detection.js";
 import { resolveEnvelopeFormatOptions } from "../envelope.js";
@@ -101,6 +105,25 @@ export function resolvePromptSilentReplyConversationType(params: {
 function normalizePromptRouteChannel(raw?: string | null): string | undefined {
   const normalized = normalizeOptionalString(raw);
   return normalized && normalized !== "none" ? normalized : undefined;
+}
+
+function shouldDeferResolvedSkillsForAutoReplyChild(sessionCtx: TemplateContext): boolean {
+  const rawMode = process.env.OPENCLAW_AUTO_REPLY_AGENT_CHILD_MODE?.trim().toLowerCase();
+  if (rawMode === "off" || rawMode === "0" || rawMode === "false") {
+    return false;
+  }
+  if (rawMode === undefined && process.env.NODE_ENV === "test") {
+    return false;
+  }
+  if (rawMode === "all") {
+    return true;
+  }
+  const provider = resolveOriginMessageProvider({
+    originatingChannel: sessionCtx.OriginatingChannel,
+    provider: sessionCtx.Provider,
+  });
+  const channel = normalizeMessageChannel(provider);
+  return Boolean(channel && isDeliverableMessageChannel(channel));
 }
 
 function normalizeToolProgressDetail(value: unknown): "explain" | "raw" | undefined {
@@ -745,6 +768,7 @@ export async function runPreparedReply(
             workspaceDir,
             cfg,
             skillFilter: opts?.skillFilter,
+            deferResolvedSkills: shouldDeferResolvedSkillsForAutoReplyChild(sessionCtx),
           });
         })();
   sessionEntry = skillResult.sessionEntry ?? sessionEntry;

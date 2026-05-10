@@ -121,6 +121,10 @@ import {
 } from "../session-utils.js";
 import { formatForLog } from "../ws-log.js";
 import { waitForAgentJob } from "./agent-job.js";
+import {
+  runGatewayAgentChildProcess,
+  shouldRunGatewayAgentInChildProcess,
+} from "./agent-child-process.js";
 import { injectTimestamp, timestampOptsFromConfig } from "./agent-timestamp.js";
 import {
   readTerminalSnapshotFromGatewayDedupe,
@@ -442,7 +446,12 @@ function dispatchAgentRunFromGateway(params: {
       // Best-effort only: background task tracking must not block agent runs.
     }
   }
-  void agentCommandFromIngress(params.ingressOpts, defaultRuntime, params.context.deps)
+  const runAgent: ReturnType<typeof agentCommandFromIngress> = shouldRunGatewayAgentInChildProcess(
+    params.ingressOpts,
+  )
+    ? (runGatewayAgentChildProcess(params.ingressOpts) as ReturnType<typeof agentCommandFromIngress>)
+    : agentCommandFromIngress(params.ingressOpts, defaultRuntime, params.context.deps);
+  void runAgent
     .then((result) => {
       const aborted = result?.meta?.aborted === true;
       if (shouldTrackTask) {

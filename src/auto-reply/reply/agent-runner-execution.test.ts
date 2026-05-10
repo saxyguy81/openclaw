@@ -124,6 +124,9 @@ vi.mock("../../runtime.js", () => ({
 
 vi.mock("../../utils/message-channel.js", () => ({
   isMarkdownCapableMessageChannel: () => true,
+  isDeliverableMessageChannel: (value: unknown) => value !== "internal",
+  normalizeMessageChannel: (value: unknown) =>
+    typeof value === "string" ? value.toLowerCase() : undefined,
   resolveMessageChannel: () => "whatsapp",
   isInternalMessageChannel: (value: unknown) => state.isInternalMessageChannelMock(value),
 }));

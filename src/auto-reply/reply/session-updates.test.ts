@@ -105,4 +105,59 @@ describe("ensureSkillSnapshot", () => {
     );
     expect(resolveAgentIdFromSessionKeyMock).not.toHaveBeenCalled();
   });
+
+  it("does not hydrate cached resolved skills when deferred to a child process", async () => {
+    vi.stubEnv("OPENCLAW_TEST_FAST", "0");
+    const sessionKey = "agent:main:slack:channel:c123";
+    const sessionEntry = {
+      sessionId: "session-1",
+      updatedAt: 1,
+      skillsSnapshot: {
+        prompt: "cached prompt",
+        skills: [{ name: "cached" }],
+        version: 0,
+      },
+    };
+
+    const result = await ensureSkillSnapshot({
+      sessionEntry,
+      sessionStore: { [sessionKey]: sessionEntry },
+      sessionKey,
+      isFirstTurnInSession: false,
+      workspaceDir: "/tmp/workspace",
+      cfg: {},
+      deferResolvedSkills: true,
+    });
+
+    expect(buildWorkspaceSkillSnapshotMock).not.toHaveBeenCalled();
+    expect(result.skillsSnapshot).toEqual(sessionEntry.skillsSnapshot);
+    expect(result.skillsSnapshot).not.toHaveProperty("resolvedSkills");
+  });
+
+  it("strips freshly built resolved skills when deferred to a child process", async () => {
+    vi.stubEnv("OPENCLAW_TEST_FAST", "0");
+    shouldRefreshSnapshotForVersionMock.mockReturnValue(true);
+    buildWorkspaceSkillSnapshotMock.mockReturnValue({
+      prompt: "fresh prompt",
+      skills: [{ name: "fresh" }],
+      resolvedSkills: [{ name: "fresh", content: "large body" }],
+      version: 1,
+    });
+
+    const result = await ensureSkillSnapshot({
+      sessionKey: "agent:main:slack:channel:c123",
+      isFirstTurnInSession: false,
+      workspaceDir: "/tmp/workspace",
+      cfg: {},
+      deferResolvedSkills: true,
+    });
+
+    expect(buildWorkspaceSkillSnapshotMock).toHaveBeenCalledTimes(1);
+    expect(result.skillsSnapshot).toMatchObject({
+      prompt: "fresh prompt",
+      skills: [{ name: "fresh" }],
+      version: 1,
+    });
+    expect(result.skillsSnapshot).not.toHaveProperty("resolvedSkills");
+  });
 });

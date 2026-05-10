@@ -80,6 +80,10 @@ import {
 import { type BlockReplyPipeline } from "./block-reply-pipeline.js";
 import { resolveOriginMessageProvider } from "./origin-routing.js";
 import type { FollowupRun } from "./queue.js";
+import {
+  runEmbeddedAgentChildProcess,
+  shouldRunEmbeddedAgentInChildProcess,
+} from "./embedded-agent-child-process.js";
 import { createBlockReplyDeliveryHandler } from "./reply-delivery.js";
 import type { ReplyMediaContext } from "./reply-media-paths.js";
 import { createReplyMediaContext } from "./reply-media-paths.runtime.js";
@@ -1541,7 +1545,7 @@ export async function runAgentTurnWithFallback(params: {
               sessionKey: params.sessionKey,
             });
             try {
-              const result = await runEmbeddedPiAgent({
+              const embeddedRunParams = {
                 ...embeddedContext,
                 allowGatewaySubagentBinding: true,
                 trigger: params.isHeartbeat ? "heartbeat" : "user",
@@ -1832,7 +1836,10 @@ export async function runAgentTurnWithFallback(params: {
                       };
                     })()
                   : undefined,
-              });
+              } satisfies Parameters<typeof runEmbeddedPiAgent>[0];
+              const result = shouldRunEmbeddedAgentInChildProcess(embeddedRunParams)
+                ? await runEmbeddedAgentChildProcess(embeddedRunParams)
+                : await runEmbeddedPiAgent(embeddedRunParams);
               bootstrapPromptWarningSignaturesSeen = resolveBootstrapWarningSignaturesSeen(
                 result.meta?.systemPromptReport,
               );
