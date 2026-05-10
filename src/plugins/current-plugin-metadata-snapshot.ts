@@ -9,6 +9,7 @@ import {
   resolvePluginControlPlaneFingerprint,
   type ResolvePluginControlPlaneContextParams,
 } from "./plugin-control-plane-context.js";
+import { clearPluginMetadataSnapshotCache } from "./plugin-metadata-snapshot.js";
 import type { PluginMetadataSnapshot } from "./plugin-metadata-snapshot.types.js";
 
 export function resolvePluginMetadataControlPlaneFingerprint(
@@ -27,6 +28,9 @@ export function setCurrentPluginMetadataSnapshot(
   snapshot: PluginMetadataSnapshot | undefined,
   options: { config?: OpenClawConfig; env?: NodeJS.ProcessEnv; workspaceDir?: string } = {},
 ): void {
+  if (!snapshot) {
+    clearPluginMetadataSnapshotCache();
+  }
   setCurrentPluginMetadataSnapshotState(
     snapshot,
     snapshot
@@ -41,6 +45,7 @@ export function setCurrentPluginMetadataSnapshot(
 }
 
 export function clearCurrentPluginMetadataSnapshot(): void {
+  clearPluginMetadataSnapshotCache();
   clearCurrentPluginMetadataSnapshotState();
 }
 

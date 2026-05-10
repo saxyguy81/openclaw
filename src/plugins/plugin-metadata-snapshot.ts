@@ -1,5 +1,8 @@
 import type { OpenClawConfig } from "../config/types.openclaw.js";
-import { measureDiagnosticsTimelineSpanSync } from "../infra/diagnostics-timeline.js";
+import {
+  emitDiagnosticsTimelineEvent,
+  measureDiagnosticsTimelineSpanSync,
+} from "../infra/diagnostics-timeline.js";
 import { resolveInstalledPluginIndexPolicyHash } from "./installed-plugin-index-policy.js";
 import type { InstalledPluginIndex } from "./installed-plugin-index.js";
 import {
@@ -15,6 +18,20 @@ import type {
 } from "./plugin-metadata-snapshot.types.js";
 import { createPluginRegistryIdNormalizer } from "./plugin-registry-id-normalizer.js";
 import { loadPluginRegistrySnapshotWithMetadata } from "./plugin-registry.js";
+
+const PLUGIN_METADATA_SCAN_CACHE_TTL_MS_ENV = "OPENCLAW_PLUGIN_METADATA_SCAN_CACHE_TTL_MS";
+const DEFAULT_PLUGIN_METADATA_SCAN_CACHE_TTL_MS = 60_000;
+const MAX_PLUGIN_METADATA_SCAN_CACHE_ENTRIES = 16;
+
+type PluginMetadataSnapshotCacheEntry = {
+  key: string;
+  snapshot: PluginMetadataSnapshot;
+  createdAtMs: number;
+  expiresAtMs: number;
+};
+
+const pluginMetadataSnapshotCache = new Map<string, PluginMetadataSnapshotCacheEntry>();
+
 export type {
   LoadPluginMetadataSnapshotParams,
   PluginMetadataManifestView,
@@ -24,6 +41,143 @@ export type {
   PluginMetadataSnapshotOwnerMaps,
   PluginMetadataSnapshotRegistryDiagnostic,
 } from "./plugin-metadata-snapshot.types.js";
+
+function parsePluginMetadataScanCacheTtlMs(env: NodeJS.ProcessEnv): number {
+  const raw = env[PLUGIN_METADATA_SCAN_CACHE_TTL_MS_ENV]?.trim().toLowerCase();
+  if (raw === "0" || raw === "false" || raw === "off" || raw === "no") {
+    return 0;
+  }
+  if (raw !== undefined && raw !== "") {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return Math.floor(parsed);
+    }
+  }
+  if (env.NODE_ENV === "test") {
+    return 0;
+  }
+  return DEFAULT_PLUGIN_METADATA_SCAN_CACHE_TTL_MS;
+}
+
+function resolvePluginMetadataSnapshotCacheKey(params: LoadPluginMetadataSnapshotParams): string {
+  const policyHash = resolveInstalledPluginIndexPolicyHash(params.config);
+  return JSON.stringify({
+    fingerprint: resolvePluginMetadataControlPlaneFingerprint({
+      config: params.config,
+      env: params.env,
+      index: params.index,
+      policyHash,
+      workspaceDir: params.workspaceDir,
+    }),
+    indexFingerprint: params.index
+      ? resolveInstalledManifestRegistryIndexFingerprint(params.index)
+      : "",
+    preferPersisted: params.preferPersisted ?? null,
+    stateDir: params.stateDir ?? "",
+  });
+}
+
+function getCachedPluginMetadataSnapshot(params: {
+  key: string;
+  ttlMs: number;
+  nowMs: number;
+  request: LoadPluginMetadataSnapshotParams;
+}): PluginMetadataSnapshot | undefined {
+  const cached = pluginMetadataSnapshotCache.get(params.key);
+  if (cached && params.ttlMs > 0 && cached.expiresAtMs > params.nowMs) {
+    return markPluginMetadataSnapshotCacheHit({
+      entry: cached,
+      exact: true,
+      nowMs: params.nowMs,
+      request: params.request,
+      ttlMs: params.ttlMs,
+    });
+  }
+  if (cached) {
+    pluginMetadataSnapshotCache.delete(params.key);
+  }
+
+  for (const [key, entry] of pluginMetadataSnapshotCache) {
+    if (params.ttlMs <= 0 || entry.expiresAtMs <= params.nowMs) {
+      pluginMetadataSnapshotCache.delete(key);
+      continue;
+    }
+    if (
+      isPluginMetadataSnapshotCompatible({
+        snapshot: entry.snapshot,
+        config: params.request.config,
+        env: params.request.env,
+        workspaceDir: params.request.workspaceDir,
+        index: params.request.index,
+      })
+    ) {
+      return markPluginMetadataSnapshotCacheHit({
+        entry,
+        exact: false,
+        nowMs: params.nowMs,
+        request: params.request,
+        ttlMs: params.ttlMs,
+      });
+    }
+  }
+
+  return undefined;
+}
+
+function markPluginMetadataSnapshotCacheHit(params: {
+  entry: PluginMetadataSnapshotCacheEntry;
+  exact: boolean;
+  nowMs: number;
+  request: LoadPluginMetadataSnapshotParams;
+  ttlMs: number;
+}): PluginMetadataSnapshot {
+  pluginMetadataSnapshotCache.delete(params.entry.key);
+  pluginMetadataSnapshotCache.set(params.entry.key, params.entry);
+  emitDiagnosticsTimelineEvent(
+    {
+      type: "mark",
+      name: "plugins.metadata.cache_hit",
+      phase: "startup",
+      attributes: {
+        ageMs: params.nowMs - params.entry.createdAtMs,
+        exact: params.exact,
+        hasWorkspaceDir: params.request.workspaceDir !== undefined,
+        hasInstalledIndex: params.request.index !== undefined,
+        ttlMs: params.ttlMs,
+      },
+    },
+    { config: params.request.config, env: params.request.env },
+  );
+  return params.entry.snapshot;
+}
+
+function rememberPluginMetadataSnapshot(params: {
+  key: string;
+  snapshot: PluginMetadataSnapshot;
+  ttlMs: number;
+  nowMs: number;
+}): void {
+  if (params.ttlMs <= 0) {
+    return;
+  }
+  pluginMetadataSnapshotCache.set(params.key, {
+    key: params.key,
+    snapshot: params.snapshot,
+    createdAtMs: params.nowMs,
+    expiresAtMs: params.nowMs + params.ttlMs,
+  });
+  while (pluginMetadataSnapshotCache.size > MAX_PLUGIN_METADATA_SCAN_CACHE_ENTRIES) {
+    const oldestKey = pluginMetadataSnapshotCache.keys().next().value;
+    if (!oldestKey) {
+      break;
+    }
+    pluginMetadataSnapshotCache.delete(oldestKey);
+  }
+}
+
+export function clearPluginMetadataSnapshotCache(): void {
+  pluginMetadataSnapshotCache.clear();
+}
 
 function resolvePluginMetadataControlPlaneFingerprint(
   params: Pick<LoadPluginMetadataSnapshotParams, "config" | "env" | "workspaceDir"> & {
@@ -173,7 +327,19 @@ export function listPluginOriginsFromMetadataSnapshot(
 export function loadPluginMetadataSnapshot(
   params: LoadPluginMetadataSnapshotParams,
 ): PluginMetadataSnapshot {
-  return measureDiagnosticsTimelineSpanSync(
+  const ttlMs = parsePluginMetadataScanCacheTtlMs(params.env);
+  const cacheKey = resolvePluginMetadataSnapshotCacheKey(params);
+  const nowMs = Date.now();
+  const cached = getCachedPluginMetadataSnapshot({
+    key: cacheKey,
+    ttlMs,
+    nowMs,
+    request: params,
+  });
+  if (cached) {
+    return cached;
+  }
+  const snapshot = measureDiagnosticsTimelineSpanSync(
     "plugins.metadata.scan",
     () => loadPluginMetadataSnapshotImpl(params),
     {
@@ -186,6 +352,13 @@ export function loadPluginMetadataSnapshot(
       },
     },
   );
+  rememberPluginMetadataSnapshot({
+    key: cacheKey,
+    snapshot,
+    ttlMs,
+    nowMs,
+  });
+  return snapshot;
 }
 
 function loadPluginMetadataSnapshotImpl(
