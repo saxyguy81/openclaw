@@ -174,6 +174,45 @@ describe("startHeartbeatRunner", () => {
     runner.stop();
   });
 
+  it("delays scheduled heartbeats during startup grace while preserving explicit event wakes", async () => {
+    useFakeHeartbeatTime();
+
+    const runSpy = vi.fn().mockResolvedValue({ status: "ran", durationMs: 1 });
+    const intervalMs = 60_000;
+    const startupGraceMs = 120_000;
+    const runner = startHeartbeatRunner({
+      cfg: heartbeatConfig([{ id: "main", heartbeat: { every: "1m" } }]),
+      runOnce: runSpy,
+      stableSchedulerSeed: TEST_SCHEDULER_SEED,
+      startupGraceMs,
+    });
+    const firstDueMs = resolveDueFromNow(0, intervalMs, "main");
+
+    await vi.advanceTimersByTimeAsync(firstDueMs + 1);
+    expect(runSpy).not.toHaveBeenCalled();
+
+    requestHeartbeat({
+      source: "exec-event",
+      intent: "event",
+      reason: "exec-event",
+      sessionKey: "agent:main:main",
+      coalesceMs: 0,
+    });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(runSpy).toHaveBeenCalledTimes(1);
+    expect(runSpy.mock.calls[0]?.[0]).toEqual(
+      expect.objectContaining({ reason: "exec-event", sessionKey: "agent:main:main" }),
+    );
+
+    await vi.advanceTimersByTimeAsync(startupGraceMs - Date.now() + 1);
+    expect(runSpy).toHaveBeenCalledTimes(2);
+    expect(runSpy.mock.calls[1]?.[0]).toEqual(
+      expect.objectContaining({ agentId: "main", reason: "interval" }),
+    );
+
+    runner.stop();
+  });
+
   it("schedules every configured agent when only global heartbeat defaults exist", async () => {
     useFakeHeartbeatTime();
 

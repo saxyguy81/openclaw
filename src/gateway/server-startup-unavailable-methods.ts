@@ -1,4 +1,5 @@
 export const STARTUP_UNAVAILABLE_GATEWAY_METHODS = [
+  "agent",
   "agent.wait",
   "chat.history",
   "models.list",

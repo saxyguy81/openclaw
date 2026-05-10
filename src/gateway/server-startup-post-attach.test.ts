@@ -22,6 +22,7 @@ const hoisted = vi.hoisted(() => {
   const startGatewayTailscaleExposure = vi.fn(async () => null);
   const logGatewayStartup = vi.fn();
   const scheduleSubagentOrphanRecovery = vi.fn();
+  const scheduleRestartAbortedMainSessionRecovery = vi.fn();
   const shouldWakeFromRestartSentinel = vi.fn(() => false);
   const scheduleRestartSentinelWake = vi.fn();
   const refreshLatestUpdateRestartSentinel = vi.fn<
@@ -57,6 +58,7 @@ const hoisted = vi.hoisted(() => {
     startGatewayTailscaleExposure,
     logGatewayStartup,
     scheduleSubagentOrphanRecovery,
+    scheduleRestartAbortedMainSessionRecovery,
     shouldWakeFromRestartSentinel,
     scheduleRestartSentinelWake,
     refreshLatestUpdateRestartSentinel,
@@ -82,6 +84,10 @@ vi.mock("../agents/session-write-lock.js", () => ({
 
 vi.mock("../agents/subagent-registry.js", () => ({
   scheduleSubagentOrphanRecovery: hoisted.scheduleSubagentOrphanRecovery,
+}));
+
+vi.mock("../agents/main-session-restart-recovery.js", () => ({
+  scheduleRestartAbortedMainSessionRecovery: hoisted.scheduleRestartAbortedMainSessionRecovery,
 }));
 
 vi.mock("../config/paths.js", async () => {
@@ -210,6 +216,7 @@ describe("startGatewayPostAttachRuntime", () => {
     hoisted.startGatewayTailscaleExposure.mockClear();
     hoisted.logGatewayStartup.mockClear();
     hoisted.scheduleSubagentOrphanRecovery.mockClear();
+    hoisted.scheduleRestartAbortedMainSessionRecovery.mockClear();
     hoisted.shouldWakeFromRestartSentinel.mockReturnValue(false);
     hoisted.scheduleRestartSentinelWake.mockClear();
     hoisted.getAcpRuntimeBackend.mockReset();
@@ -631,7 +638,66 @@ describe("startGatewayPostAttachRuntime", () => {
     );
   });
 
+  it("delays main-session restart recovery until after agent startup grace", async () => {
+    vi.stubEnv("OPENCLAW_AGENT_STARTUP_GRACE_MS", "1000");
+
+    await startGatewayPostAttachRuntime(createPostAttachParams());
+
+    await vi.waitFor(() => {
+      expect(hoisted.scheduleRestartAbortedMainSessionRecovery).toHaveBeenCalledTimes(1);
+    });
+    expect(hoisted.scheduleRestartAbortedMainSessionRecovery).toHaveBeenCalledWith({
+      delayMs: 6_000,
+    });
+  });
+
+  it("defers restart sentinel continuations until after agent startup grace", async () => {
+    vi.useFakeTimers();
+    vi.stubEnv("VITEST", "");
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("OPENCLAW_AGENT_STARTUP_GRACE_MS", "1000");
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-restart-sentinel-delay-"));
+    fs.writeFileSync(path.join(stateDir, "restart-sentinel.json"), "{}\n");
+    vi.stubEnv("OPENCLAW_STATE_DIR", stateDir);
+
+    try {
+      const deps = {} as never;
+      await startGatewaySidecars({
+        cfg: { hooks: { internal: { enabled: false } } } as never,
+        pluginRegistry: createPostAttachParams().pluginRegistry,
+        defaultWorkspaceDir: "/tmp/openclaw-workspace",
+        deps,
+        startChannels: vi.fn(async () => undefined),
+        log: { warn: vi.fn() },
+        logHooks: {
+          info: vi.fn(),
+          warn: vi.fn(),
+          error: vi.fn(),
+        },
+        logChannels: {
+          info: vi.fn(),
+          error: vi.fn(),
+        },
+      });
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(hoisted.scheduleRestartSentinelWake).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(750);
+      expect(hoisted.scheduleRestartSentinelWake).toHaveBeenCalledWith({
+        deps,
+        requestHeartbeat: false,
+        deferContinuationMs: 6_000,
+      });
+    } finally {
+      vi.useRealTimers();
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
   it("keeps startup-gated methods unavailable while sidecars are still resuming", async () => {
+    vi.useFakeTimers();
+    vi.stubEnv("OPENCLAW_AGENT_STARTUP_GRACE_MS", "1000");
     let resumeSidecars!: () => void;
     const sidecarsReady = new Promise<{ pluginServices: null }>((resolve) => {
       resumeSidecars = () => resolve({ pluginServices: null });
@@ -641,31 +707,32 @@ describe("startGatewayPostAttachRuntime", () => {
     });
     const unavailableGatewayMethods = new Set<string>(STARTUP_UNAVAILABLE_GATEWAY_METHODS);
 
-    await startGatewayPostAttachRuntime(
-      {
-        ...createPostAttachParams(),
-        unavailableGatewayMethods,
-        deferSidecars: true,
-      },
-      createPostAttachRuntimeDeps({ startGatewaySidecars }),
-    );
+    try {
+      await startGatewayPostAttachRuntime(
+        {
+          ...createPostAttachParams(),
+          unavailableGatewayMethods,
+          deferSidecars: true,
+        },
+        createPostAttachRuntimeDeps({ startGatewaySidecars }),
+      );
 
-    await vi.waitFor(
-      () => {
-        expect(startGatewaySidecars).toHaveBeenCalledTimes(1);
-      },
-      { timeout: 10_000 },
-    );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(startGatewaySidecars).toHaveBeenCalledTimes(1);
+      expect([...unavailableGatewayMethods]).toEqual([...STARTUP_UNAVAILABLE_GATEWAY_METHODS]);
+      expect(hoisted.startPluginServices).not.toHaveBeenCalled();
 
-    expect([...unavailableGatewayMethods]).toEqual([...STARTUP_UNAVAILABLE_GATEWAY_METHODS]);
-    expect(hoisted.startPluginServices).not.toHaveBeenCalled();
-
-    resumeSidecars();
-    await vi.waitFor(() => {
+      resumeSidecars();
+      await vi.advanceTimersByTimeAsync(0);
+      expect([...unavailableGatewayMethods]).toEqual(["agent"]);
+      await vi.advanceTimersByTimeAsync(999);
+      expect([...unavailableGatewayMethods]).toEqual(["agent"]);
+      await vi.advanceTimersByTimeAsync(1);
       expect([...unavailableGatewayMethods]).toEqual([]);
-    });
-    expect([...unavailableGatewayMethods]).toEqual([]);
-    expect(startGatewaySidecars).toHaveBeenCalledTimes(1);
+      expect(startGatewaySidecars).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("dispatches registered gateway startup internal hooks without configured hook packs", async () => {

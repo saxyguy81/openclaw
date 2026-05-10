@@ -58,7 +58,7 @@ describe("gateway startup primary model warmup", () => {
       agents: {
         defaults: {
           model: {
-            primary: "openai-codex/gpt-5.4",
+            primary: "openai/gpt-5.4",
           },
         },
       },
@@ -74,7 +74,7 @@ describe("gateway startup primary model warmup", () => {
       "/tmp/agent",
       expect.objectContaining({
         workspaceDir: "/tmp/workspace",
-        providerDiscoveryProviderIds: ["openai-codex"],
+        providerDiscoveryProviderIds: ["openai"],
         providerDiscoveryTimeoutMs: 5000,
         providerDiscoveryEntriesOnly: true,
       }),
@@ -130,6 +130,24 @@ describe("gateway startup primary model warmup", () => {
     expect(piModelModuleLoadedMock).not.toHaveBeenCalled();
   });
 
+  it("skips startup warmup for openai-codex so gateway boot does not touch Codex auth", async () => {
+    await prewarmConfiguredPrimaryModel({
+      cfg: {
+        agents: {
+          defaults: {
+            model: {
+              primary: "openai-codex/gpt-5.5",
+            },
+          },
+        },
+      } as OpenClawConfig,
+      log: { warn: vi.fn() },
+    });
+
+    expect(ensureOpenClawModelsJsonMock).not.toHaveBeenCalled();
+    expect(piModelModuleLoadedMock).not.toHaveBeenCalled();
+  });
+
   it("skips static warmup when a non-PI agent runtime is forced", async () => {
     resolveEmbeddedAgentRuntimeMock.mockReturnValue("codex");
     await prewarmConfiguredPrimaryModel({
@@ -155,7 +173,7 @@ describe("gateway startup primary model warmup", () => {
       agents: {
         defaults: {
           model: {
-            primary: "openai-codex/gpt-5.4",
+            primary: "openai/gpt-5.4",
           },
         },
       },
@@ -171,7 +189,7 @@ describe("gateway startup primary model warmup", () => {
       "/tmp/agent",
       expect.objectContaining({
         workspaceDir: "/tmp/workspace",
-        providerDiscoveryProviderIds: ["openai-codex"],
+        providerDiscoveryProviderIds: ["openai"],
         providerDiscoveryTimeoutMs: 5000,
         providerDiscoveryEntriesOnly: true,
       }),

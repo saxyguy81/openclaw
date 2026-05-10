@@ -1,5 +1,5 @@
 import path from "node:path";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { InternalHookEvent } from "../../internal-hooks.js";
 
 const runBootOnce = vi.fn();
@@ -27,7 +27,7 @@ vi.mock("../../../logging/subsystem.js", () => ({
   createSubsystemLogger: () => createMockLogger(),
 }));
 
-const { default: runBootChecklist } = await import("./handler.js");
+const { __testing, default: runBootChecklist } = await import("./handler.js");
 
 function makeEvent(overrides?: Partial<InternalHookEvent>): InternalHookEvent {
   return {
@@ -59,6 +59,12 @@ describe("boot-md handler", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    delete process.env.OPENCLAW_BOOT_MD_STARTUP_GRACE_MS;
+    delete process.env.OPENCLAW_AGENT_STARTUP_GRACE_MS;
   });
 
   it("skips non-gateway events", async () => {
@@ -147,5 +153,38 @@ describe("boot-md handler", () => {
     expect(runBootOnce).toHaveBeenCalledWith(
       expect.objectContaining({ cfg, workspaceDir: MAIN_WORKSPACE_DIR, agentId: "main" }),
     );
+  });
+
+  it("defaults boot startup delay to zero under tests", () => {
+    expect(__testing.resolveBootMdStartupGraceMs({ VITEST: "true" })).toBe(0);
+  });
+
+  it("delays boot runs when startup grace is explicitly configured", async () => {
+    vi.useFakeTimers();
+    process.env.OPENCLAW_BOOT_MD_STARTUP_GRACE_MS = "25";
+    const cfg = setupSingleMainAgentBootConfig({ agents: { list: [{ id: "main" }] } });
+    runBootOnce.mockResolvedValue({ status: "ran" });
+
+    const promise = runBootChecklist(makeEvent({ context: { cfg } }));
+    await vi.advanceTimersByTimeAsync(24);
+
+    expect(logDebug).toHaveBeenCalledWith(
+      "boot-md startup delayed until agent startup grace elapses",
+      { delayMs: 25 },
+    );
+    expect(runBootOnce).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(1);
+    await promise;
+
+    expect(runBootOnce).toHaveBeenCalledTimes(1);
+  });
+
+  it("derives boot startup delay from the agent startup grace in production", () => {
+    expect(
+      __testing.resolveBootMdStartupGraceMs({
+        OPENCLAW_AGENT_STARTUP_GRACE_MS: "12000",
+      }),
+    ).toBe(132_000);
   });
 });

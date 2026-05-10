@@ -29,6 +29,9 @@ const ACP_BACKEND_READY_POLL_MS = 50;
 const PRIMARY_MODEL_PREWARM_TIMEOUT_MS = 5_000;
 const STARTUP_PROVIDER_DISCOVERY_TIMEOUT_MS = 5_000;
 const SKIP_STARTUP_MODEL_PREWARM_ENV = "OPENCLAW_SKIP_STARTUP_MODEL_PREWARM";
+const AGENT_STARTUP_GRACE_MS_ENV = "OPENCLAW_AGENT_STARTUP_GRACE_MS";
+const DEFAULT_AGENT_STARTUP_GRACE_MS = 30_000;
+const MAIN_SESSION_RECOVERY_STARTUP_DELAY_BUFFER_MS = 5_000;
 const QMD_STARTUP_IDLE_DELAY_MS = 120_000;
 const RESTART_SENTINEL_FILENAME = "restart-sentinel.json";
 
@@ -60,6 +63,48 @@ function shouldCheckRestartSentinel(env: NodeJS.ProcessEnv = process.env): boole
 function shouldSkipStartupModelPrewarm(env: NodeJS.ProcessEnv = process.env): boolean {
   const raw = env[SKIP_STARTUP_MODEL_PREWARM_ENV]?.trim().toLowerCase();
   return raw === "1" || raw === "true" || raw === "yes" || raw === "on";
+}
+
+function resolveAgentStartupGraceMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env[AGENT_STARTUP_GRACE_MS_ENV]?.trim();
+  if (!raw) {
+    return DEFAULT_AGENT_STARTUP_GRACE_MS;
+  }
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    return DEFAULT_AGENT_STARTUP_GRACE_MS;
+  }
+  return Math.floor(parsed);
+}
+
+function resolveMainSessionRecoveryStartupDelayMs(env: NodeJS.ProcessEnv = process.env): number {
+  return resolveAgentStartupGraceMs(env) + MAIN_SESSION_RECOVERY_STARTUP_DELAY_BUFFER_MS;
+}
+
+function releaseStartupUnavailableGatewayMethods(params: {
+  unavailableGatewayMethods: Set<string>;
+  log: { info: (msg: string) => void };
+}): void {
+  for (const method of STARTUP_UNAVAILABLE_GATEWAY_METHODS) {
+    if (method !== "agent") {
+      params.unavailableGatewayMethods.delete(method);
+    }
+  }
+  if (!params.unavailableGatewayMethods.has("agent")) {
+    return;
+  }
+  const graceMs = resolveAgentStartupGraceMs();
+  const releaseAgent = () => {
+    if (params.unavailableGatewayMethods.delete("agent")) {
+      params.log.info(`gateway agent method available after startup grace (${graceMs}ms)`);
+    }
+  };
+  if (graceMs === 0) {
+    releaseAgent();
+    return;
+  }
+  const timer = setTimeout(releaseAgent, graceMs);
+  timer.unref?.();
 }
 
 function resolveGatewayMemoryStartupPolicy(cfg: OpenClawConfig): GatewayMemoryStartupPolicy {
@@ -218,6 +263,13 @@ function isConfiguredCliBackendPrimary(params: {
   );
 }
 
+function shouldSkipStartupModelPrewarmProvider(params: {
+  provider: string;
+  normalizeProviderId: (provider: string) => string;
+}): boolean {
+  return params.normalizeProviderId(params.provider) === "openai-codex";
+}
+
 async function hasGatewayStartupInternalHookListeners(): Promise<boolean> {
   const { hasInternalHookListeners } = await import("../hooks/internal-hooks.js");
   return hasInternalHookListeners("gateway", "startup");
@@ -288,6 +340,9 @@ async function prewarmConfiguredPrimaryModel(params: {
     defaultProvider: DEFAULT_PROVIDER,
     defaultModel: DEFAULT_MODEL,
   });
+  if (shouldSkipStartupModelPrewarmProvider({ provider, normalizeProviderId })) {
+    return;
+  }
   if (isCliProvider(provider, params.cfg)) {
     return;
   }
@@ -597,7 +652,11 @@ export async function startGatewaySidecars(params: {
       setTimeout(() => {
         void import("./server-restart-sentinel.js")
           .then(({ scheduleRestartSentinelWake }) =>
-            scheduleRestartSentinelWake({ deps: params.deps }),
+            scheduleRestartSentinelWake({
+              deps: params.deps,
+              requestHeartbeat: false,
+              deferContinuationMs: resolveMainSessionRecoveryStartupDelayMs(),
+            }),
           )
           .catch((err) => {
             params.log.warn(`restart sentinel wake failed to schedule: ${String(err)}`);
@@ -623,7 +682,9 @@ export async function startGatewaySidecars(params: {
     run: async () => {
       const { scheduleRestartAbortedMainSessionRecovery } =
         await import("../agents/main-session-restart-recovery.js");
-      scheduleRestartAbortedMainSessionRecovery();
+      scheduleRestartAbortedMainSessionRecovery({
+        delayMs: resolveMainSessionRecoveryStartupDelayMs(),
+      });
     },
   });
 
@@ -797,9 +858,10 @@ export async function startGatewayPostAttachRuntime(
             loaderStatsAfter.sourceTransformFallbacks - loaderStatsBefore.sourceTransformFallbacks,
           ],
         ]);
-        for (const method of STARTUP_UNAVAILABLE_GATEWAY_METHODS) {
-          params.unavailableGatewayMethods.delete(method);
-        }
+        releaseStartupUnavailableGatewayMethods({
+          unavailableGatewayMethods: params.unavailableGatewayMethods,
+          log: params.log,
+        });
         params.onPluginServices?.(result.pluginServices);
         params.onSidecarsReady?.();
         params.startupTrace?.mark("sidecars.ready");
@@ -871,6 +933,8 @@ export const __testing = {
   prewarmConfiguredPrimaryModelWithTimeout,
   refreshLatestUpdateRestartSentinelIfPresent,
   resolveGatewayMemoryStartupPolicy,
+  resolveMainSessionRecoveryStartupDelayMs,
   schedulePrimaryModelPrewarm,
+  shouldSkipStartupModelPrewarmProvider,
   shouldSkipStartupModelPrewarm,
 };

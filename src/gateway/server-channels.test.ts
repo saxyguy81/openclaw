@@ -421,6 +421,40 @@ describe("server-channels auto restart", () => {
     expect(startAccount).toHaveBeenCalledTimes(1);
   });
 
+  it("does not pin startup tracing on long-running account tasks", async () => {
+    const activeStartupMeasures = new Set<string>();
+    const completedStartupMeasures: string[] = [];
+    const startupTrace = {
+      measure: vi.fn(async <T,>(name: string, run: () => T | Promise<T>): Promise<T> => {
+        activeStartupMeasures.add(name);
+        try {
+          return await run();
+        } finally {
+          activeStartupMeasures.delete(name);
+          completedStartupMeasures.push(name);
+        }
+      }),
+    };
+    const startAccount = vi.fn(
+      async ({ abortSignal }: { abortSignal: AbortSignal }) =>
+        await new Promise<void>((resolve) => {
+          abortSignal.addEventListener("abort", () => resolve(), { once: true });
+        }),
+    );
+
+    installTestRegistry(createTestPlugin({ startAccount }));
+    const manager = createManager({ startupTrace });
+
+    await manager.startChannel("discord", DEFAULT_ACCOUNT_ID);
+    await flushMicrotasks();
+
+    expect(startAccount).toHaveBeenCalledTimes(1);
+    expect(activeStartupMeasures.has("channels.discord.start-account")).toBe(false);
+    expect(completedStartupMeasures).not.toContain("channels.discord.start-account");
+
+    await manager.stopChannel("discord", DEFAULT_ACCOUNT_ID);
+  });
+
   it("cancels a pending startup when the account is stopped mid-boot", async () => {
     const startupGate = createDeferred();
     const isConfigured = vi.fn(async () => {

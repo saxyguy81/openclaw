@@ -204,6 +204,9 @@ export {
 } from "./heartbeat-summary.js";
 
 type HeartbeatConfig = AgentDefaultsConfig["heartbeat"];
+const HEARTBEAT_STARTUP_GRACE_MS_ENV = "OPENCLAW_HEARTBEAT_STARTUP_GRACE_MS";
+const DEFAULT_HEARTBEAT_STARTUP_GRACE_MS = 120_000;
+
 type HeartbeatAgent = {
   agentId: string;
   heartbeat?: HeartbeatConfig;
@@ -229,6 +232,20 @@ type HeartbeatAgentState = {
   /** Set true after a flood-defer is logged to avoid log spam. Reset when a run actually fires. */
   floodLoggedSinceLastRun: boolean;
 };
+
+function resolveHeartbeatStartupGraceMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = normalizeOptionalString(env[HEARTBEAT_STARTUP_GRACE_MS_ENV]);
+  if (raw !== undefined) {
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed >= 0
+      ? Math.floor(parsed)
+      : DEFAULT_HEARTBEAT_STARTUP_GRACE_MS;
+  }
+  if (env.VITEST || env.NODE_ENV === "test") {
+    return 0;
+  }
+  return DEFAULT_HEARTBEAT_STARTUP_GRACE_MS;
+}
 
 type ActiveHoursSchedule = {
   start?: string;
@@ -1924,9 +1941,17 @@ export function startHeartbeatRunner(opts: {
   abortSignal?: AbortSignal;
   runOnce?: typeof runHeartbeatOnce;
   stableSchedulerSeed?: string;
+  startupGraceMs?: number;
 }): HeartbeatRunner {
   const runtime = opts.runtime ?? defaultRuntime;
   const runOnce = opts.runOnce ?? runHeartbeatOnce;
+  const startedAtMs = Date.now();
+  const startupGraceMs =
+    typeof opts.startupGraceMs === "number" &&
+    Number.isFinite(opts.startupGraceMs) &&
+    opts.startupGraceMs >= 0
+      ? Math.floor(opts.startupGraceMs)
+      : resolveHeartbeatStartupGraceMs();
   const state = {
     cfg: opts.cfg ?? getRuntimeConfig(),
     runtime,
@@ -1934,6 +1959,9 @@ export function startHeartbeatRunner(opts: {
     agents: new Map<string, HeartbeatAgentState>(),
     timer: null as NodeJS.Timeout | null,
     stopped: false,
+    startedAtMs,
+    startupGraceMs,
+    startupGraceLogged: false,
   };
   let initialized = false;
   let heartbeatTimeoutOverflowWarned = false;
@@ -2032,12 +2060,23 @@ export function startHeartbeatRunner(opts: {
     const now = Date.now();
     let nextDue = Number.POSITIVE_INFINITY;
     for (const agent of state.agents.values()) {
-      if (agent.nextDueMs < nextDue) {
-        nextDue = agent.nextDueMs;
+      const eligibleDueMs = Math.max(agent.nextDueMs, state.startedAtMs + state.startupGraceMs);
+      if (eligibleDueMs < nextDue) {
+        nextDue = eligibleDueMs;
       }
     }
     if (!Number.isFinite(nextDue)) {
       return;
+    }
+    if (
+      state.startupGraceMs > 0 &&
+      nextDue === state.startedAtMs + state.startupGraceMs &&
+      !state.startupGraceLogged
+    ) {
+      state.startupGraceLogged = true;
+      log.info("heartbeat: delaying scheduled heartbeat until startup grace elapses", {
+        startupGraceMs: state.startupGraceMs,
+      });
     }
     const rawDelay = Math.max(0, nextDue - now);
     if (rawDelay > MAX_SAFE_TIMEOUT_DELAY_MS && !heartbeatTimeoutOverflowWarned) {

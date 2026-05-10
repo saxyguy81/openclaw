@@ -4,6 +4,7 @@ const EVENT_LOOP_MONITOR_RESOLUTION_MS = 20;
 const EVENT_LOOP_DELAY_WARN_MS = 1_000;
 const EVENT_LOOP_UTILIZATION_WARN = 0.95;
 const CPU_CORE_RATIO_WARN = 0.9;
+const EVENT_LOOP_UTILIZATION_MIN_SAMPLE_MS = 5_000;
 
 type EventLoopDelayMonitor = ReturnType<typeof monitorEventLoopDelay>;
 type EventLoopUtilization = ReturnType<typeof performance.eventLoopUtilization>;
@@ -38,6 +39,32 @@ function nanosecondsToMilliseconds(value: number): number {
   return roundMetric(value / 1_000_000, 1);
 }
 
+export function resolveGatewayEventLoopHealthReasonsForSample(params: {
+  intervalMs: number;
+  delayP99Ms: number;
+  delayMaxMs: number;
+  utilization: number;
+  cpuCoreRatio: number;
+}): GatewayEventLoopHealthReason[] {
+  const reasons: GatewayEventLoopHealthReason[] = [];
+
+  if (
+    params.delayP99Ms >= EVENT_LOOP_DELAY_WARN_MS ||
+    params.delayMaxMs >= EVENT_LOOP_DELAY_WARN_MS
+  ) {
+    reasons.push("event_loop_delay");
+  }
+  const hasSustainedSample = params.intervalMs >= EVENT_LOOP_UTILIZATION_MIN_SAMPLE_MS;
+  if (hasSustainedSample && params.utilization >= EVENT_LOOP_UTILIZATION_WARN) {
+    reasons.push("event_loop_utilization");
+  }
+  if (hasSustainedSample && params.cpuCoreRatio >= CPU_CORE_RATIO_WARN) {
+    reasons.push("cpu");
+  }
+
+  return reasons;
+}
+
 export function createGatewayEventLoopHealthMonitor(): GatewayEventLoopHealthMonitor {
   let monitor: EventLoopDelayMonitor | null = null;
   let lastWallAt = Date.now();
@@ -70,17 +97,13 @@ export function createGatewayEventLoopHealthMonitor(): GatewayEventLoopHealthMon
       const delayMaxMs = nanosecondsToMilliseconds(monitor.max);
       const cpuTotalMs = roundMetric((cpuUsage.user + cpuUsage.system) / 1_000, 1);
       const cpuCoreRatio = roundMetric(cpuTotalMs / intervalMs);
-      const reasons: GatewayEventLoopHealthReason[] = [];
-
-      if (delayP99Ms >= EVENT_LOOP_DELAY_WARN_MS || delayMaxMs >= EVENT_LOOP_DELAY_WARN_MS) {
-        reasons.push("event_loop_delay");
-      }
-      if (utilization >= EVENT_LOOP_UTILIZATION_WARN) {
-        reasons.push("event_loop_utilization");
-      }
-      if (cpuCoreRatio >= CPU_CORE_RATIO_WARN) {
-        reasons.push("cpu");
-      }
+      const reasons = resolveGatewayEventLoopHealthReasonsForSample({
+        intervalMs,
+        delayP99Ms,
+        delayMaxMs,
+        utilization,
+        cpuCoreRatio,
+      });
 
       monitor.reset();
       lastWallAt = now;

@@ -1,26 +1,46 @@
+import { EventEmitter } from "node:events";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SessionScope } from "../config/sessions/types.js";
 
-const agentCommand = vi.fn();
+const spawnMock = vi.hoisted(() => vi.fn());
 
-vi.mock("../commands/agent.js", () => ({
-  agentCommand,
-  agentCommandFromIngress: agentCommand,
-}));
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  return {
+    ...actual,
+    spawn: spawnMock,
+  };
+});
 
-const { runBootOnce } = await import("./boot.js");
-const { resolveAgentIdFromSessionKey, resolveAgentMainSessionKey, resolveMainSessionKey } =
+const { __testing, runBootOnce } = await import("./boot.js");
+const { resolveAgentIdFromSessionKey, resolveMainSessionKey } =
   await import("../config/sessions/main-session.js");
 const { resolveStorePath } = await import("../config/sessions/paths.js");
 const { loadSessionStore, saveSessionStore } = await import("../config/sessions/store.js");
 
 describe("runBootOnce", () => {
+  const originalBootEntrypoint = process.env.OPENCLAW_BOOT_MD_ENTRYPOINT;
+  const originalBootTimeout = process.env.OPENCLAW_BOOT_MD_CHILD_TIMEOUT_MS;
+  const restartChecklistBoot = [
+    "# BOOT.md - Gateway Restart Checklist",
+    "",
+    "First test whether `memory/restart-resume.json` exists. Do not read it unless",
+    "the existence check succeeds; a missing file is the normal/no-op state.",
+    "",
+    "Track update state in `memory/upgrade-status.json`.",
+  ].join("\n");
+
   type BootWorkspaceOptions = {
     bootAsDirectory?: boolean;
     bootContent?: string;
+  };
+  type MockChild = EventEmitter & {
+    kill: ReturnType<typeof vi.fn>;
+    pid: number;
+    unref: ReturnType<typeof vi.fn>;
   };
 
   const resolveMainStore = (
@@ -37,8 +57,24 @@ describe("runBootOnce", () => {
 
   beforeEach(async () => {
     vi.clearAllMocks();
+    spawnMock.mockReset();
+    process.env.OPENCLAW_BOOT_MD_ENTRYPOINT = "/tmp/openclaw-entry.js";
+    delete process.env.OPENCLAW_BOOT_MD_CHILD_TIMEOUT_MS;
     const { storePath } = resolveMainStore();
     await fs.rm(storePath, { force: true });
+  });
+
+  afterEach(() => {
+    if (originalBootEntrypoint === undefined) {
+      delete process.env.OPENCLAW_BOOT_MD_ENTRYPOINT;
+    } else {
+      process.env.OPENCLAW_BOOT_MD_ENTRYPOINT = originalBootEntrypoint;
+    }
+    if (originalBootTimeout === undefined) {
+      delete process.env.OPENCLAW_BOOT_MD_CHILD_TIMEOUT_MS;
+    } else {
+      process.env.OPENCLAW_BOOT_MD_CHILD_TIMEOUT_MS = originalBootTimeout;
+    }
   });
 
   const makeDeps = () => ({
@@ -68,28 +104,43 @@ describe("runBootOnce", () => {
     }
   };
 
-  const mockAgentUpdatesMainSession = (storePath: string, sessionKey: string) => {
-    agentCommand.mockImplementation(async (opts: { sessionId?: string }) => {
-      const current = loadSessionStore(storePath, { skipCache: true });
-      current[sessionKey] = {
-        sessionId: String(opts.sessionId),
-        updatedAt: Date.now(),
-      };
-      await saveSessionStore(storePath, current);
+  const createMockChild = (): MockChild => {
+    const child = new EventEmitter() as MockChild;
+    child.kill = vi.fn(() => true);
+    child.pid = 12345;
+    child.unref = vi.fn();
+    return child;
+  };
+
+  const mockBootChildExit = (options: {
+    code?: number;
+    signal?: NodeJS.Signals | null;
+    stderr?: string;
+    beforeClose?: (args: string[]) => Promise<void> | void;
+  } = {}) => {
+    spawnMock.mockImplementation((_command: string, args: string[]) => {
+      const child = createMockChild();
+      setImmediate(async () => {
+        try {
+          await options.beforeClose?.(args);
+          child.emit("close", options.code ?? 0, options.signal ?? null);
+        } catch (err) {
+          child.emit("error", err);
+        }
+      });
+      return child;
     });
   };
 
-  const expectMainSessionRestored = (params: {
-    storePath: string;
-    sessionKey: string;
-    expectedSessionId?: string;
-  }) => {
-    const restored = loadSessionStore(params.storePath, { skipCache: true });
-    if (params.expectedSessionId === undefined) {
-      expect(restored[params.sessionKey]).toBeUndefined();
-      return;
-    }
-    expect(restored[params.sessionKey]?.sessionId).toBe(params.expectedSessionId);
+  const readArg = (args: string[], flag: string): string | undefined => {
+    const index = args.indexOf(flag);
+    return index >= 0 ? args[index + 1] : undefined;
+  };
+
+  const writeMemoryFile = async (workspaceDir: string, filename: string, content: string) => {
+    const memoryDir = path.join(workspaceDir, "memory");
+    await fs.mkdir(memoryDir, { recursive: true });
+    await fs.writeFile(path.join(memoryDir, filename), content, "utf-8");
   };
 
   it("skips when BOOT.md is missing", async () => {
@@ -98,7 +149,7 @@ describe("runBootOnce", () => {
         status: "skipped",
         reason: "missing",
       });
-      expect(agentCommand).not.toHaveBeenCalled();
+      expect(spawnMock).not.toHaveBeenCalled();
     });
   });
 
@@ -109,7 +160,7 @@ describe("runBootOnce", () => {
       if (result.status === "failed") {
         expect(result.reason.length).toBeGreaterThan(0);
       }
-      expect(agentCommand).not.toHaveBeenCalled();
+      expect(spawnMock).not.toHaveBeenCalled();
     });
   });
 
@@ -122,73 +173,191 @@ describe("runBootOnce", () => {
         status: "skipped",
         reason,
       });
-      expect(agentCommand).not.toHaveBeenCalled();
+      expect(spawnMock).not.toHaveBeenCalled();
     });
   });
 
-  it("runs agent command when BOOT.md exists", async () => {
+  it("builds the BOOT.md child-process invocation", () => {
+    const invocation = __testing.buildLocalAgentBootInvocation({
+      sessionKey: "agent:main:explicit:boot-session",
+      sessionId: "boot-session",
+      message: "check boot",
+      env: {
+        OPENCLAW_BOOT_MD_ENTRYPOINT: "/tmp/openclaw-entry.js",
+        OPENCLAW_BOOT_MD_CHILD_TIMEOUT_MS: "600000",
+      } as NodeJS.ProcessEnv,
+    });
+
+    expect(invocation.command).toBe("/usr/bin/nice");
+    expect(invocation.args).toEqual([
+      "-n",
+      "10",
+      process.execPath,
+      "/tmp/openclaw-entry.js",
+      "agent",
+      "--local",
+      "--json",
+      "--session-key",
+      "agent:main:explicit:boot-session",
+      "--session-id",
+      "boot-session",
+      "--message",
+      "check boot",
+      "--timeout",
+      "570",
+    ]);
+    expect(invocation.timeoutMs).toBe(600_000);
+  });
+
+  it("can disable low-priority nice wrapper for the BOOT.md child process", () => {
+    const invocation = __testing.buildLocalAgentBootInvocation({
+      sessionKey: "agent:main:explicit:boot-session",
+      sessionId: "boot-session",
+      message: "check boot",
+      env: {
+        OPENCLAW_BOOT_MD_ENTRYPOINT: "/tmp/openclaw-entry.js",
+        OPENCLAW_BOOT_MD_CHILD_NICE: "0",
+      } as NodeJS.ProcessEnv,
+    });
+
+    expect(invocation.command).toBe(process.execPath);
+    expect(invocation.args.slice(0, 2)).toEqual(["/tmp/openclaw-entry.js", "agent"]);
+  });
+
+  it("runs agent command in a child process when BOOT.md exists", async () => {
     const content = "Say hello when you wake up.";
     await withBootWorkspace({ bootContent: content }, async (workspaceDir) => {
-      agentCommand.mockResolvedValue(undefined);
+      mockBootChildExit();
       await expect(runBootOnce({ cfg: {}, deps: makeDeps(), workspaceDir })).resolves.toEqual({
         status: "ran",
       });
 
-      expect(agentCommand).toHaveBeenCalledTimes(1);
-      const call = agentCommand.mock.calls[0]?.[0];
-      expect(call).toEqual(
-        expect.objectContaining({
-          deliver: false,
-          sessionKey: resolveMainSessionKey({}),
-        }),
+      expect(spawnMock).toHaveBeenCalledTimes(1);
+      const args = spawnMock.mock.calls[0]?.[1] as string[];
+      expect(args).toEqual(
+        expect.arrayContaining([
+          "agent",
+          "--local",
+          "--json",
+          "--session-key",
+          "--message",
+        ]),
       );
-      expect(call?.message).toContain("BOOT.md:");
-      expect(call?.message).toContain(content);
-      expect(call?.message).toContain("NO_REPLY");
+      const sessionId = readArg(args, "--session-id");
+      expect(readArg(args, "--session-key")).toBe(`agent:main:explicit:${sessionId}`);
+      const message = readArg(args, "--message");
+      expect(message).toContain("BOOT.md:");
+      expect(message).toContain(content);
+      expect(message).toContain("NO_REPLY");
     });
   });
 
-  it("returns failed when agent command throws", async () => {
+  it("skips the restart checklist when no resume or upgrade work is pending", async () => {
+    await withBootWorkspace({ bootContent: restartChecklistBoot }, async (workspaceDir) => {
+      await writeMemoryFile(
+        workspaceDir,
+        "upgrade-status.json",
+        JSON.stringify({
+          currentVersion: "2026.5.7",
+          targetVersion: "2026.5.7",
+          status: "complete",
+          failureReason: null,
+          nextAction: "None. Already current.",
+          questionsForScott: [],
+        }),
+      );
+
+      await expect(runBootOnce({ cfg: {}, deps: makeDeps(), workspaceDir })).resolves.toEqual({
+        status: "skipped",
+        reason: "no-actionable-state",
+      });
+      expect(spawnMock).not.toHaveBeenCalled();
+    });
+  });
+
+  it("runs the restart checklist when restart-resume.json exists", async () => {
+    await withBootWorkspace({ bootContent: restartChecklistBoot }, async (workspaceDir) => {
+      await writeMemoryFile(workspaceDir, "restart-resume.json", JSON.stringify({ threads: [] }));
+      mockBootChildExit();
+
+      await expect(runBootOnce({ cfg: {}, deps: makeDeps(), workspaceDir })).resolves.toEqual({
+        status: "ran",
+      });
+      expect(spawnMock).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("runs the restart checklist when upgrade status is actionable", async () => {
+    await withBootWorkspace({ bootContent: restartChecklistBoot }, async (workspaceDir) => {
+      await writeMemoryFile(
+        workspaceDir,
+        "upgrade-status.json",
+        JSON.stringify({
+          currentVersion: "2026.5.7",
+          targetVersion: "2026.5.8",
+          status: "pending-retry",
+          failureReason: "notarget",
+          nextAction: "retry after publish",
+          questionsForScott: [],
+        }),
+      );
+      mockBootChildExit();
+
+      await expect(runBootOnce({ cfg: {}, deps: makeDeps(), workspaceDir })).resolves.toEqual({
+        status: "ran",
+      });
+      expect(spawnMock).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("returns failed when the child agent command cannot be spawned", async () => {
     await withBootWorkspace({ bootContent: "Wake up and report." }, async (workspaceDir) => {
-      agentCommand.mockRejectedValue(new Error("boom"));
+      spawnMock.mockImplementation(() => {
+        throw new Error("spawn denied");
+      });
       await expect(runBootOnce({ cfg: {}, deps: makeDeps(), workspaceDir })).resolves.toEqual({
         status: "failed",
-        reason: expect.stringContaining("agent run failed: boom"),
+        reason: expect.stringContaining("spawn denied"),
       });
-      expect(agentCommand).toHaveBeenCalledTimes(1);
+      expect(spawnMock).toHaveBeenCalledTimes(1);
     });
   });
 
   it("uses per-agent session key when agentId is provided", async () => {
     await withBootWorkspace({ bootContent: "Check status." }, async (workspaceDir) => {
-      agentCommand.mockResolvedValue(undefined);
+      mockBootChildExit();
       const cfg = {};
       const agentId = "ops";
       await expect(runBootOnce({ cfg, deps: makeDeps(), workspaceDir, agentId })).resolves.toEqual({
         status: "ran",
       });
 
-      expect(agentCommand).toHaveBeenCalledTimes(1);
-      const perAgentCall = agentCommand.mock.calls[0]?.[0];
-      expect(perAgentCall?.sessionKey).toBe(resolveAgentMainSessionKey({ cfg, agentId }));
+      expect(spawnMock).toHaveBeenCalledTimes(1);
+      const args = spawnMock.mock.calls[0]?.[1] as string[];
+      expect(readArg(args, "--session-key")).toBe(
+        `agent:ops:explicit:${readArg(args, "--session-id")}`,
+      );
     });
   });
 
   it("generates new session ID when no existing session exists", async () => {
     const content = "Say hello when you wake up.";
     await withBootWorkspace({ bootContent: content }, async (workspaceDir) => {
-      agentCommand.mockResolvedValue(undefined);
+      mockBootChildExit();
       const cfg = {};
       await expect(runBootOnce({ cfg, deps: makeDeps(), workspaceDir })).resolves.toEqual({
         status: "ran",
       });
 
-      expect(agentCommand).toHaveBeenCalledTimes(1);
-      const call = agentCommand.mock.calls[0]?.[0];
+      expect(spawnMock).toHaveBeenCalledTimes(1);
+      const args = spawnMock.mock.calls[0]?.[1] as string[];
 
       // Verify a boot-style session ID was generated (format: boot-YYYY-MM-DD_HH-MM-SS-xxx-xxxxxxxx)
-      expect(call?.sessionId).toMatch(
+      expect(readArg(args, "--session-id")).toMatch(
         /^boot-\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}-\d{3}-[0-9a-f]{8}$/,
+      );
+      expect(readArg(args, "--session-key")).toBe(
+        `agent:main:explicit:${readArg(args, "--session-id")}`,
       );
     });
   });
@@ -207,23 +376,26 @@ describe("runBootOnce", () => {
         },
       });
 
-      agentCommand.mockResolvedValue(undefined);
+      mockBootChildExit();
       await expect(runBootOnce({ cfg, deps: makeDeps(), workspaceDir })).resolves.toEqual({
         status: "ran",
       });
 
-      expect(agentCommand).toHaveBeenCalledTimes(1);
-      const call = agentCommand.mock.calls[0]?.[0];
+      expect(spawnMock).toHaveBeenCalledTimes(1);
+      const args = spawnMock.mock.calls[0]?.[1] as string[];
 
-      expect(call?.sessionId).not.toBe(existingSessionId);
-      expect(call?.sessionId).toMatch(
+      expect(readArg(args, "--session-id")).not.toBe(existingSessionId);
+      expect(readArg(args, "--session-id")).toMatch(
         /^boot-\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}-\d{3}-[0-9a-f]{8}$/,
       );
-      expect(call?.sessionKey).toBe(sessionKey);
+      expect(readArg(args, "--session-key")).not.toBe(sessionKey);
+      expect(readArg(args, "--session-key")).toBe(
+        `agent:main:explicit:${readArg(args, "--session-id")}`,
+      );
     });
   });
 
-  it("restores the original main session mapping after the boot run", async () => {
+  it("preserves the original main session mapping while boot uses an explicit session key", async () => {
     const content = "Check if the system is healthy.";
     await withBootWorkspace({ bootContent: content }, async (workspaceDir) => {
       const cfg = {};
@@ -237,27 +409,29 @@ describe("runBootOnce", () => {
         },
       });
 
-      mockAgentUpdatesMainSession(storePath, sessionKey);
+      mockBootChildExit();
       await expect(runBootOnce({ cfg, deps: makeDeps(), workspaceDir })).resolves.toEqual({
         status: "ran",
       });
 
-      expectMainSessionRestored({ storePath, sessionKey, expectedSessionId: existingSessionId });
+      const restored = loadSessionStore(storePath, { skipCache: true });
+      expect(restored[sessionKey]?.sessionId).toBe(existingSessionId);
     });
   });
 
-  it("removes a boot-created main-session mapping when none existed before", async () => {
+  it("does not create a main-session mapping when none existed before", async () => {
     await withBootWorkspace({ bootContent: "health check" }, async (workspaceDir) => {
       const cfg = {};
       const { sessionKey, storePath } = resolveMainStore(cfg);
 
-      mockAgentUpdatesMainSession(storePath, sessionKey);
+      mockBootChildExit();
 
       await expect(runBootOnce({ cfg, deps: makeDeps(), workspaceDir })).resolves.toEqual({
         status: "ran",
       });
 
-      expectMainSessionRestored({ storePath, sessionKey });
+      const restored = loadSessionStore(storePath, { skipCache: true });
+      expect(restored[sessionKey]).toBeUndefined();
     });
   });
 });
