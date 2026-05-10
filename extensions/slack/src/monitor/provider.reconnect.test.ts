@@ -6,6 +6,7 @@ import {
   startSlackSocketAndWaitForDisconnect,
 } from "./provider-support.js";
 import {
+  formatSlackSocketConnectedMessage,
   formatSlackSocketReconnectMessage,
   formatSlackSocketStartRetryMessage,
 } from "./provider.js";
@@ -98,6 +99,15 @@ describe("slack socket reconnect helpers", () => {
         delayMs: 2_340,
       }),
     ).toBe("slack socket disconnected (disconnect); reconnecting in 2s (attempt 1/12)");
+  });
+
+  it("formats every successful socket connection, including reconnects", () => {
+    expect(formatSlackSocketConnectedMessage({ reconnected: false })).toBe(
+      "slack socket mode connected",
+    );
+    expect(formatSlackSocketConnectedMessage({ reconnected: true })).toBe(
+      "slack socket mode reconnected",
+    );
   });
 
   it("formats missing and unserializable socket errors without leaking undefined", () => {

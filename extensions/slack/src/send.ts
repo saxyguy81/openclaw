@@ -25,7 +25,7 @@ import { markdownToSlackMrkdwnChunks } from "./format.js";
 import { SLACK_TEXT_LIMIT } from "./limits.js";
 import { loadOutboundMediaFromUrl } from "./runtime-api.js";
 import { recordSlackThreadParticipation } from "./sent-thread-cache.js";
-import { parseSlackTarget } from "./targets.js";
+import { looksLikeSlackTargetId, parseSlackTarget } from "./targets.js";
 import { normalizeSlackThreadTsCandidate } from "./thread-ts.js";
 import { resolveSlackBotToken } from "./token.js";
 import { truncateSlackText } from "./truncate.js";
@@ -311,6 +311,11 @@ function resolveToken(params: {
 }
 
 function parseRecipient(raw: string): SlackRecipient {
+  if (!looksLikeSlackTargetId(raw)) {
+    throw new Error(
+      "Slack recipient must be a channel/user ID or mention; resolve names before sending.",
+    );
+  }
   const target = parseSlackTarget(raw);
   if (!target) {
     throw new Error("Recipient is required for Slack sends");

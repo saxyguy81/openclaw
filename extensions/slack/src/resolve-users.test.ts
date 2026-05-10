@@ -56,4 +56,32 @@ describe("resolveSlackUserAllowlist", () => {
 
     expect(res[0]).toEqual({ input: "@missing-user", resolved: false });
   });
+
+  it("treats @U ids as ids but does not treat channel targets as users", async () => {
+    const client = {
+      users: {
+        list: vi.fn().mockResolvedValue({
+          members: [
+            {
+              id: "U123",
+              name: "scott",
+              deleted: false,
+              is_bot: false,
+              profile: { display_name: "Scott" },
+            },
+          ],
+        }),
+      },
+    };
+
+    const res = await resolveSlackUserAllowlist({
+      token: "xoxb-test",
+      entries: ["@U123", "slack:user:U123", "slack:channel:C123"],
+      client: client as never,
+    });
+
+    expect(res[0]).toMatchObject({ input: "@U123", resolved: true, id: "U123" });
+    expect(res[1]).toMatchObject({ input: "slack:user:U123", resolved: true, id: "U123" });
+    expect(res[2]).toEqual({ input: "slack:channel:C123", resolved: false });
+  });
 });

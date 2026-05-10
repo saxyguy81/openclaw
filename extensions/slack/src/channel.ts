@@ -225,6 +225,9 @@ async function resolveSlackSendContext(params: {
 }
 
 function parseSlackExplicitTarget(raw: string) {
+  if (!looksLikeSlackTargetId(raw)) {
+    return null;
+  }
   const target = parseSlackTarget(raw, { defaultKind: "channel" });
   if (!target) {
     return null;
@@ -265,6 +268,9 @@ async function resolveSlackOutboundSessionRoute(params: {
   threadId?: string | number | null;
   currentSessionKey?: string | null;
 }) {
+  if (!looksLikeSlackTargetId(params.target)) {
+    return null;
+  }
   const parsed = parseSlackTarget(params.target, { defaultKind: "channel" });
   if (!parsed) {
     return null;

@@ -22,6 +22,26 @@ function slackDnsRequestError(): Error {
 }
 
 describe("sendMessageSlack NO_REPLY guard", () => {
+  it("rejects unresolved names before any Slack API call", async () => {
+    const client = createSlackSendTestClient();
+
+    await expect(
+      sendMessageSlack("talk-max2", "hello", {
+        token: "xoxb-test",
+        cfg: SLACK_TEST_CFG,
+        client,
+      }),
+    ).rejects.toThrow(/resolve names before sending/i);
+    await expect(
+      sendMessageSlack("slack:user:Scott Hanan", "hello", {
+        token: "xoxb-test",
+        cfg: SLACK_TEST_CFG,
+        client,
+      }),
+    ).rejects.toThrow(/resolve names before sending/i);
+    expect(client.chat.postMessage).not.toHaveBeenCalled();
+  });
+
   it("suppresses NO_REPLY text before any Slack API call", async () => {
     const client = createSlackSendTestClient();
     const result = await sendMessageSlack("channel:C123", "NO_REPLY", {

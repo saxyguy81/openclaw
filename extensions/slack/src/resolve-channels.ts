@@ -36,14 +36,25 @@ function parseSlackChannelMention(raw: string): { id?: string; name?: string } {
   if (!trimmed) {
     return {};
   }
-  const mention = trimmed.match(/^<#([A-Z0-9]+)(?:\|([^>]+))?>$/i);
+  const slackConversationIdPattern = "[CGD](?=[A-Z0-9]*\\d)[A-Z0-9]+";
+  const mention = trimmed.match(
+    new RegExp(`^<#(${slackConversationIdPattern})(?:\\|([^>]+))?>$`, "i"),
+  );
   if (mention) {
     const id = mention[1]?.toUpperCase();
     const name = mention[2]?.trim();
     return { id, name };
   }
-  const prefixed = trimmed.replace(/^(slack:|channel:)/i, "");
-  if (/^[CG][A-Z0-9]+$/i.test(prefixed)) {
+  const hashId = trimmed.match(new RegExp(`^#(${slackConversationIdPattern})$`, "i"));
+  if (hashId) {
+    return { id: hashId[1]?.toUpperCase() };
+  }
+  let prefixed = trimmed.replace(/^slack:/i, "");
+  if (/^(user):/i.test(prefixed)) {
+    return { name: prefixed };
+  }
+  prefixed = prefixed.replace(/^(channel|group|dm):/i, "");
+  if (new RegExp(`^${slackConversationIdPattern}$`, "i").test(prefixed)) {
     return { id: prefixed.toUpperCase() };
   }
   const name = prefixed.replace(/^#/, "").trim();

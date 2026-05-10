@@ -53,12 +53,21 @@ function parseSlackUserInput(raw: string): { id?: string; name?: string; email?:
   if (!trimmed) {
     return {};
   }
-  const mention = trimmed.match(/^<@([A-Z0-9]+)>$/i);
+  const slackUserIdPattern = "[UW](?=[A-Z0-9]*\\d)[A-Z0-9]+";
+  const mention = trimmed.match(new RegExp(`^<@(${slackUserIdPattern})>$`, "i"));
   if (mention) {
     return { id: mention[1]?.toUpperCase() };
   }
-  const prefixed = trimmed.replace(/^(slack:|user:)/i, "");
-  if (/^[A-Z][A-Z0-9]+$/i.test(prefixed)) {
+  const atUserId = trimmed.match(new RegExp(`^@(${slackUserIdPattern})$`, "i"));
+  if (atUserId) {
+    return { id: atUserId[1]?.toUpperCase() };
+  }
+  let prefixed = trimmed.replace(/^slack:/i, "");
+  if (/^(channel|group):/i.test(prefixed)) {
+    return { name: prefixed };
+  }
+  prefixed = prefixed.replace(/^(user|dm):/i, "");
+  if (new RegExp(`^${slackUserIdPattern}$`, "i").test(prefixed)) {
     return { id: prefixed.toUpperCase() };
   }
   if (trimmed.includes("@") && !trimmed.startsWith("@")) {

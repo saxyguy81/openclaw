@@ -107,6 +107,10 @@ export function formatSlackSocketStartRetryMessage(params: {
   return `slack socket mode failed to start; retry ${params.attempt}/${maxAttempts} in ${Math.round(params.delayMs / 1000)}s reason="${formatUnknownError(params.error)}"`;
 }
 
+export function formatSlackSocketConnectedMessage(params: { reconnected: boolean }) {
+  return params.reconnected ? "slack socket mode reconnected" : "slack socket mode connected";
+}
+
 function parseApiAppIdFromAppToken(raw?: string) {
   const token = raw?.trim();
   if (!token) {
@@ -472,12 +476,11 @@ export async function monitorSlackProvider(opts: MonitorSlackOpts = {}) {
             app,
             abortSignal: opts.abortSignal,
             onStarted: () => {
+              const reconnected = hasLoggedSocketConnected;
               reconnectAttempts = 0;
               publishSlackConnectedStatus(opts.setStatus);
-              if (!hasLoggedSocketConnected) {
-                hasLoggedSocketConnected = true;
-                runtime.log?.("slack socket mode connected");
-              }
+              hasLoggedSocketConnected = true;
+              runtime.log?.(formatSlackSocketConnectedMessage({ reconnected }));
             },
           });
           if (!disconnect) {
