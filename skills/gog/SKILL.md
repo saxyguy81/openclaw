@@ -57,6 +57,19 @@ Common commands
 - Sheets metadata: `gog sheets metadata <sheetId> --json`
 - Docs export: `gog docs export <docId> --format txt --out /tmp/doc.txt`
 - Docs cat: `gog docs cat <docId>`
+- Docs copy/backup: `gog docs copy <docId> "Backup title" --json --no-input`
+- Docs whole-body write: `gog docs write <docId> --file ./content.txt --no-input`
+- Docs formatted section/sentinel replacement: `gog docs find-replace <docId> '<existing text>' --content-file ./replacement.md --format markdown --first --no-input`
+
+Google Docs write safety
+
+- Prefer `scripts/gog-docs-safe-write.sh` for full-document updates. It exports and compares first so unchanged whole-body writes skip backup and mutation, uses one Docs write when content changed, retries 429/rateLimitExceeded with exponential backoff, creates a Drive backup by default, and has a wrapper-level dry-run that does not call mutating `gog` commands.
+- `gog docs write` replaces the document body in one Docs batch update. Use it when plain text or literal markdown is acceptable.
+- `gog docs find-replace --content-file --format markdown --first` can preserve richer formatting and tables, but only when replacing existing text that is already in the live document. Check that `replacements` is greater than zero; if it is zero, stop and reassess.
+- Never clear a real target doc to add a placeholder for a later replacement. Do not run `gog docs clear` on a live doc as part of a rewrite flow. A failed follow-up write can leave the doc blank or placeholder-only.
+- Do not create a placeholder in the real doc unless the final replacement has already been proven on a separate throwaway document and the user accepts the risk. Prefer replacing an existing small sentinel or exact section.
+- On 429 `rateLimitExceeded`, stop issuing new Docs writes and retry the same single operation after at least 65 seconds, then back off exponentially. Do not split a failed write into clear/write/find-replace.
+- For destructive-looking commands, use the wrapper's `--dry-run`; do not rely on placing `--dry-run` after a `gog docs write` command.
 
 Calendar Colors
 
@@ -111,6 +124,6 @@ Notes
 - Set `GOG_ACCOUNT=you@gmail.com` to avoid repeating `--account`.
 - For scripting, prefer `--json` plus `--no-input`.
 - Sheets values can be passed via `--values-json` (recommended) or as inline rows.
-- Docs supports export/cat/copy. In-place edits require a Docs API client (not in gog).
+- Docs supports export/cat/copy/write/insert/delete/find-replace/clear/structure in this install. Use the safe-write wrapper or one native Docs write operation whenever possible.
 - Confirm before sending mail or creating events.
 - `gog gmail search` returns one row per thread; use `gog gmail messages search` when you need every individual email returned separately.
