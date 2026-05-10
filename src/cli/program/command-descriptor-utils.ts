@@ -2,7 +2,8 @@ import type { Command } from "commander";
 import { sanitizeForLog } from "../../terminal/ansi.js";
 import type { NamedCommandDescriptor } from "./command-group-descriptors.js";
 
-export type CommandDescriptorLike = Pick<NamedCommandDescriptor, "name" | "description">;
+export type CommandDescriptorLike = Pick<NamedCommandDescriptor, "name" | "description"> &
+  Pick<Partial<NamedCommandDescriptor>, "hidden">;
 
 const SAFE_COMMAND_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 
@@ -76,6 +77,9 @@ export function addCommandDescriptorsToProgram(
   existingCommands: Set<string> = new Set(),
 ): Set<string> {
   for (const descriptor of descriptors) {
+    if (descriptor.hidden) {
+      continue;
+    }
     const name = assertSafeCommandDescriptorName(descriptor.name);
     if (existingCommands.has(name)) {
       continue;

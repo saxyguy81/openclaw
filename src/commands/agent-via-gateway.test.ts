@@ -211,6 +211,21 @@ describe("agentCliCommand", () => {
     });
   });
 
+  it("accepts an explicit session key for gateway and local runs", async () => {
+    await withTempStore(async () => {
+      mockGatewaySuccessReply();
+
+      await agentCliCommand({ message: "hi", sessionKey: "agent:main:main" }, runtime);
+
+      expect(callGateway).toHaveBeenCalledTimes(1);
+      expect(callGateway.mock.calls[0]?.[0]).toMatchObject({
+        params: {
+          sessionKey: "agent:main:main",
+        },
+      });
+    });
+  });
+
   it("routes diagnostics to stderr before JSON gateway execution", async () => {
     await withTempStore(async () => {
       const response = {
@@ -426,6 +441,29 @@ describe("agentCliCommand", () => {
       });
       expect(agentCommand.mock.calls[0]?.[0]).not.toHaveProperty("resultMetaOverrides");
       expect(runtime.log).toHaveBeenCalledWith("local");
+    });
+  });
+
+  it("passes explicit session keys to embedded local runs", async () => {
+    await withTempStore(async () => {
+      mockLocalAgentReply();
+
+      await agentCliCommand(
+        {
+          message: "hi",
+          sessionKey: "agent:main:main",
+          local: true,
+        },
+        runtime,
+      );
+
+      expect(callGateway).not.toHaveBeenCalled();
+      expect(agentCommand).toHaveBeenCalledTimes(1);
+      expect(agentCommand.mock.calls[0]?.[0]).toMatchObject({
+        sessionKey: "agent:main:main",
+        cleanupBundleMcpOnRunEnd: true,
+        cleanupCliLiveSessionOnRunEnd: true,
+      });
     });
   });
 

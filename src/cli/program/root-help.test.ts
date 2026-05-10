@@ -18,12 +18,24 @@ vi.mock("./core-command-descriptors.js", () => ({
       description: "Show status",
       hasSubcommands: false,
     },
+    {
+      name: "agent-child",
+      description: "Internal child entrypoint",
+      hasSubcommands: false,
+      hidden: true,
+    },
   ],
   getCoreCliCommandDescriptors: () => [
     {
       name: "status",
       description: "Show status",
       hasSubcommands: false,
+    },
+    {
+      name: "agent-child",
+      description: "Internal child entrypoint",
+      hasSubcommands: false,
+      hidden: true,
     },
   ],
   getCoreCliCommandsWithSubcommands: () => [],
@@ -77,5 +89,7 @@ describe("root help", () => {
     expect(text).toContain("config");
     expect(text).toContain("matrix");
     expect(text).toContain("Matrix channel utilities");
+    expect(text).not.toContain("agent-child");
+    expect(text).not.toContain("Internal child entrypoint");
   });
 });

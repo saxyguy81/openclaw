@@ -1,5 +1,7 @@
 import type { Command } from "commander";
+import { agentChildCommand } from "../../commands/agent-child.js";
 import { agentCliCommand } from "../../commands/agent-via-gateway.js";
+import { embeddedAgentChildCommand } from "../../commands/embedded-agent-child.js";
 import {
   agentsAddCommand,
   agentsBindingsCommand,
@@ -22,11 +24,32 @@ import { collectOption } from "./helpers.js";
 
 export function registerAgentCommands(program: Command, args: { agentChannelOptions: string }) {
   program
+    .command("agent-child", { hidden: true })
+    .requiredOption("--payload-file <path>", "Path to serialized internal ingress payload")
+    .action(async (opts) => {
+      const deps = createDefaultDeps();
+      await runCommandWithRuntime(defaultRuntime, async () => {
+        await agentChildCommand(opts, defaultRuntime, deps);
+      });
+    });
+
+  program
+    .command("embedded-agent-child", { hidden: true })
+    .requiredOption("--payload-file <path>", "Path to serialized embedded agent payload")
+    .action(async (opts) => {
+      const deps = createDefaultDeps();
+      await runCommandWithRuntime(defaultRuntime, async () => {
+        await embeddedAgentChildCommand(opts, defaultRuntime, deps);
+      });
+    });
+
+  program
     .command("agent")
     .description("Run an agent turn via the Gateway (use --local for embedded)")
     .requiredOption("-m, --message <text>", "Message body for the agent")
     .option("-t, --to <number>", "Recipient number in E.164 used to derive the session key")
     .option("--session-id <id>", "Use an explicit session id")
+    .option("--session-key <key>", "Use a full session key")
     .option("--agent <id>", "Agent id (overrides routing bindings)")
     .option("--model <id>", "Model override for this run (provider/model or model id)")
     .option(

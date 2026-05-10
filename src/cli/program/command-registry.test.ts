@@ -7,6 +7,8 @@ import type { ProgramContext } from "./context.js";
 vi.mock("./register.agent.js", () => ({
   registerAgentCommands: (program: Command) => {
     program.command("agent");
+    program.command("agent-child", { hidden: true });
+    program.command("embedded-agent-child", { hidden: true });
     program.command("agents");
   },
 }));
@@ -77,6 +79,8 @@ describe("command-registry", () => {
     expect(names).toContain("crestodian");
     expect(names).toContain("mcp");
     expect(names).toContain("agent");
+    expect(names).toContain("agent-child");
+    expect(names).toContain("embedded-agent-child");
     expect(names).toContain("agents");
   });
 
@@ -90,6 +94,8 @@ describe("command-registry", () => {
     expect(names).toContain("commitments");
     expect(names).toContain("tasks");
     expect(names).not.toContain("agent");
+    expect(names).not.toContain("agent-child");
+    expect(names).not.toContain("embedded-agent-child");
     expect(names).not.toContain("crestodian");
     expect(names).not.toContain("status");
     expect(names).not.toContain("doctor");
@@ -104,6 +110,19 @@ describe("command-registry", () => {
     // The registrar also installs the singular "agent" command from the same entry.
     const agentCmd = program.commands.find((c) => c.name() === "agent");
     expect(agentCmd).toBeDefined();
+  });
+
+  it("registerCoreCliByName resolves hidden internal child commands to the agent entry", async () => {
+    const program = createProgram();
+    const found = await registerCoreCliByName(
+      program,
+      testProgramContext,
+      "embedded-agent-child",
+    );
+    expect(found).toBe(true);
+    expect(program.commands.find((c) => c.name() === "embedded-agent-child")).toBeDefined();
+    expect(program.commands.find((c) => c.name() === "agent-child")).toBeDefined();
+    expect(program.commands.find((c) => c.name() === "agent")).toBeDefined();
   });
 
   it("registerCoreCliByName returns false for unknown commands", async () => {
@@ -134,6 +153,17 @@ describe("command-registry", () => {
     expect(names).toContain("doctor");
     expect(names).toContain("status");
     expect(names.length).toBeGreaterThan(1);
+  });
+
+  it("hides internal child placeholders from root help", () => {
+    const program = createProgram();
+    registerCoreCliCommands(program, testProgramContext, ["node", "openclaw", "--help"]);
+
+    expect(namesOf(program)).toContain("agent-child");
+    expect(namesOf(program)).toContain("embedded-agent-child");
+    const help = program.helpInformation();
+    expect(help).not.toContain("agent-child");
+    expect(help).not.toContain("embedded-agent-child");
   });
 
   it("treats maintenance commands as top-level builtins", async () => {

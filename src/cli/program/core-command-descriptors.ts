@@ -76,6 +76,18 @@ const coreCliCommandCatalog = defineCommandDescriptorCatalog([
     hasSubcommands: false,
   },
   {
+    name: "agent-child",
+    description: "Internal agent child process entrypoint",
+    hasSubcommands: false,
+    hidden: true,
+  },
+  {
+    name: "embedded-agent-child",
+    description: "Internal embedded agent child process entrypoint",
+    hasSubcommands: false,
+    hidden: true,
+  },
+  {
     name: "agents",
     description: "Manage isolated agents (workspaces, auth, routing)",
     hasSubcommands: true,
