@@ -23,10 +23,20 @@ import {
 } from "../../../routing/session-key.js";
 import { resolveHookConfig } from "../../config.js";
 import type { HookHandler } from "../../hooks.js";
-import { generateSlugViaLLM } from "../../llm-slug-generator.js";
 import { findPreviousSessionFile, getRecentSessionContentWithResetFallback } from "./transcript.js";
 
 const log = createSubsystemLogger("hooks/session-memory");
+type GenerateSlugViaLLM = typeof import("../../llm-slug-generator.js").generateSlugViaLLM;
+
+let generateSlugViaLLMImpl: GenerateSlugViaLLM | undefined;
+
+async function loadGenerateSlugViaLLM(): Promise<GenerateSlugViaLLM> {
+  if (!generateSlugViaLLMImpl) {
+    const mod = await import("../../llm-slug-generator.js");
+    generateSlugViaLLMImpl = mod.generateSlugViaLLM;
+  }
+  return generateSlugViaLLMImpl;
+}
 
 function pickDateTimePart(
   parts: Intl.DateTimeFormatPart[],
@@ -233,6 +243,7 @@ async function saveSessionMemoryNow(event: Parameters<HookHandler>[0]): Promise<
       if (sessionContent && cfg && allowLlmSlug) {
         log.debug("Calling generateSlugViaLLM...");
         // Use LLM to generate a descriptive slug
+        const generateSlugViaLLM = await loadGenerateSlugViaLLM();
         slug = await generateSlugViaLLM({ sessionContent, cfg });
         log.debug("Generated slug", { slug });
       }
